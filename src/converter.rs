@@ -90,21 +90,145 @@ pub fn resolve_chain_for_batch(
     (valid, dep_indices, dep_map, invalid)
 }
 
+fn json_scalar_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// 把含 Xray `extra` 的 xhttp-opts 规整为 Mihomo v1.19.22+ 兼容格式。
+fn mihomo_xhttp_opts(xh: &Value) -> Value {
+    let Some(src) = xh.as_object() else { return xh.clone() };
+    let mut out = Map::new();
+    for (k, v) in src {
+        if k != "extra" { out.insert(k.clone(), v.clone()); }
+    }
+    if let Some(extra) = src.get("extra").and_then(Value::as_object) {
+        if !out.contains_key("headers") {
+            if let Some(h) = extra.get("headers").and_then(Value::as_object) {
+                if !h.is_empty() { out.insert("headers".into(), Value::Object(h.clone())); }
+            }
+        }
+        if !out.contains_key("no-grpc-header") {
+            if let Some(v) = extra.get("noGRPCHeader") {
+                out.insert("no-grpc-header".into(), Value::Bool(v.as_bool().unwrap_or(false)));
+            }
+        }
+        for (xk, mk) in [
+            ("xPaddingBytes", "x-padding-bytes"),
+            ("scMaxEachPostBytes", "sc-max-each-post-bytes"),
+            ("scMinPostsIntervalMs", "sc-min-posts-interval-ms"),
+        ] {
+            if !out.contains_key(mk) {
+                if let Some(v) = extra.get(xk).filter(|v| !v.is_null()) {
+                    out.insert(mk.into(), Value::String(json_scalar_to_string(v)));
+                }
+            }
+        }
+        if !out.contains_key("reuse-settings") {
+            if let Some(xmux) = extra.get("xmux").and_then(Value::as_object) {
+                let mut reuse = Map::new();
+                for (xk, mk) in [
+                    ("maxConcurrency", "max-concurrency"),
+                    ("maxConnections", "max-connections"),
+                    ("cMaxReuseTimes", "c-max-reuse-times"),
+                    ("hMaxRequestTimes", "h-max-request-times"),
+                    ("hMaxReusableSecs", "h-max-reusable-secs"),
+                    ("hKeepAlivePeriod", "h-keep-alive-period"),
+                ] {
+                    if let Some(v) = xmux.get(xk).filter(|v| !v.is_null()) {
+                        reuse.insert(mk.into(), v.clone());
+                    }
+                }
+                if !reuse.is_empty() { out.insert("reuse-settings".into(), Value::Object(reuse)); }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 pub fn sanitize_mihomo_proxy(p: &IndexMap<String, Value>, name: &str, skip_verify: bool) -> IndexMap<String, Value> {
     let mut clean = IndexMap::new();
     clean.insert("name".into(), Value::String(name.to_string()));
+    let pinned = p.get("x-pcs").and_then(Value::as_str).map(str::to_string);
     for (k, v) in p {
         if k != "name" && !k.starts_with("x-") { clean.insert(k.clone(), v.clone()); }
     }
     let mut t = clean.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
     if t == "socks" { t = "socks5".into(); }
     clean.insert("type".into(), Value::String(t.clone()));
-    if !clean.contains_key("skip-cert-verify") && skip_verify { clean.insert("skip-cert-verify".into(), Value::Bool(true)); }
+    // 工具栏“跳过证书验证”是全局开关：开启时强制覆盖导入时写入的旧值
+    if skip_verify {
+        clean.insert("skip-cert-verify".into(), Value::Bool(true));
+    }
+    // hysteria2 的证书固定参数在导入时存为 x-pcs，导出到 Mihomo 需映射为 fingerprint
+    if t == "hysteria2" {
+        if let Some(pin) = pinned {
+            clean.insert("fingerprint".into(), Value::String(pin));
+        }
+    }
     let fp_ok = clean.get("client-fingerprint").and_then(Value::as_str)
         .map(|s| VALID_UTLS_FPS.contains(&s.trim().to_ascii_lowercase().as_str())).unwrap_or(false);
     if !fp_ok { clean.shift_remove("client-fingerprint"); }
     if t == "hysteria2" && clean.contains_key("obfs") && clean.get("obfs-password").and_then(Value::as_str).unwrap_or("").is_empty() {
         clean.shift_remove("obfs");
+    }
+    // 传输层归一：与 Python 原版保持一致，避免 Mihomo 识别不了网络类型导致延迟/测速全部失败
+    let net = clean.get("network").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    match net.as_str() {
+        "kcp" => {
+            clean.insert("network".into(), Value::String("mkcp".into()));
+            if !clean.contains_key("mkcp-opts") {
+                if let Some(v) = clean.shift_remove("kcp-opts") {
+                    clean.insert("mkcp-opts".into(), v);
+                }
+            }
+        }
+        "httpupgrade" => {
+            // Mihomo 用 ws + v2ray-http-upgrade 表示 httpupgrade
+            let hu = clean.shift_remove("httpupgrade-opts").unwrap_or_else(|| json!({}));
+            let mut ws = Map::new();
+            let path = hu.get("path").and_then(Value::as_str).map(str::trim)
+                .filter(|s| !s.is_empty()).unwrap_or("/");
+            ws.insert("path".into(), Value::String(path.to_string()));
+            ws.insert("v2ray-http-upgrade".into(), Value::Bool(true));
+            if let Some(host) = hu.get("host").and_then(Value::as_str).map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut headers = Map::new();
+                headers.insert("Host".into(), Value::String(host.to_string()));
+                ws.insert("headers".into(), Value::Object(headers));
+            }
+            clean.insert("network".into(), Value::String("ws".into()));
+            clean.insert("ws-opts".into(), Value::Object(ws));
+        }
+        "xhttp" => {
+            if let Some(opts) = clean.get("xhttp-opts").cloned() {
+                clean.insert("xhttp-opts".into(), mihomo_xhttp_opts(&opts));
+            }
+        }
+        _ => {}
+    }
+    // WireGuard 需要远端 DNS 解析参数，否则 Mihomo 无法建连（与原版一致）
+    if t == "wireguard" {
+        if !clean.contains_key("remote-dns-resolve") {
+            clean.insert("remote-dns-resolve".into(), Value::Bool(true));
+        }
+        let dns_empty = match clean.get("dns") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(a)) => a.is_empty(),
+            Some(Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        if dns_empty {
+            let dns = if clean.get("ipv6").and_then(Value::as_bool).unwrap_or(false) {
+                json!(["1.1.1.1", "2606:4700:4700::1111"])
+            } else {
+                json!(["1.1.1.1", "8.8.8.8"])
+            };
+            clean.insert("dns".into(), dns);
+        }
     }
     clean
 }
@@ -232,13 +356,155 @@ pub fn mihomo_proxy_to_share_link(p: &IndexMap<String, Value>, name: &str) -> Op
             let cred = format!("{}:{}", p.get("cipher").and_then(Value::as_str).unwrap_or(""), p.get("password").and_then(Value::as_str).unwrap_or(""));
             Some(format!("ss://{}@{hp}#{rem_enc}", base64_encode_urlsafe_nopad(&cred)))
         }
+        "ssr" => {
+            // SSR 格式：ssr://base64(server:port:protocol:cipher:obfs:base64pwd/?obfsparam=...&protoparam=...&remarks=...)
+            let pwd_b64 = base64_encode_urlsafe_nopad(p.get("password").and_then(Value::as_str).unwrap_or(""));
+            let ssr_main = format!("{}:{}:{}:{}:{}:{}",
+                server, port_u,
+                p.get("protocol").and_then(Value::as_str).unwrap_or("origin"),
+                p.get("cipher").and_then(Value::as_str).unwrap_or(""),
+                p.get("obfs").and_then(Value::as_str).unwrap_or("plain"),
+                pwd_b64,
+            );
+            let mut q_parts = Vec::new();
+            if let Some(op) = p.get("obfs-param").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                q_parts.push(format!("obfsparam={}", base64_encode_urlsafe_nopad(op)));
+            }
+            if let Some(pp) = p.get("protocol-param").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                q_parts.push(format!("protoparam={}", base64_encode_urlsafe_nopad(pp)));
+            }
+            q_parts.push(format!("remarks={}", base64_encode_urlsafe_nopad(&remarks)));
+            let full = format!("{ssr_main}/?{}", q_parts.join("&"));
+            Some(format!("ssr://{}", base64_encode_urlsafe_nopad(&full)))
+        }
+        "tuic" => {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("congestion_control", p.get("congestion-controller").and_then(Value::as_str).unwrap_or("bbr"));
+            ser.append_pair("udp_relay_mode", p.get("udp-relay-mode").and_then(Value::as_str).unwrap_or("native"));
+            if let Some(sni) = p.get("sni").and_then(Value::as_str) { ser.append_pair("sni", sni); }
+            if let Some(ins) = p.get("skip-cert-verify").and_then(Value::as_bool) {
+                ser.append_pair("allow_insecure", if ins { "1" } else { "0" });
+            }
+            if p.get("disable-sni").and_then(Value::as_bool).unwrap_or(false) { ser.append_pair("disable_sni", "1"); }
+            // uuid:password@host:port 或 token@host:port
+            let auth = if let Some(uuid) = p.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                format!("{uuid}:{}", pct_encode(p.get("password").and_then(Value::as_str).unwrap_or("")))
+            } else {
+                p.get("token").and_then(Value::as_str).unwrap_or("").to_string()
+            };
+            Some(format!("tuic://{auth}@{hp}?{}#{rem_enc}", ser.finish()))
+        }
         "hysteria2" => {
             let pw = pct_encode(p.get("password").and_then(Value::as_str).unwrap_or(""));
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
             if let Some(sni) = p.get("sni").and_then(Value::as_str) { ser.append_pair("sni", sni); }
             if let Some(ins) = p.get("skip-cert-verify").and_then(Value::as_bool) { ser.append_pair("insecure", if ins { "1" } else { "0" }); }
+            if let Some(obfs) = p.get("obfs").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("obfs", obfs); }
+            if let Some(opw) = p.get("obfs-password").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("obfs-password", opw); }
+            if let Some(mport) = p.get("ports").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("mport", mport); }
+            let pinned = p.get("x-pcs").or_else(|| p.get("fingerprint")).and_then(Value::as_str);
+            if let Some(pin) = pinned { ser.append_pair("pinSHA256", pin); }
             let q = ser.finish();
             Some(if q.is_empty() { format!("hy2://{pw}@{hp}#{rem_enc}") } else { format!("hy2://{pw}@{hp}?{q}#{rem_enc}") })
+        }
+        "hysteria" => {
+            // Hysteria v1 格式：hysteria://host:port?protocol=...&auth=...&upmbps=...&downmbps=...
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("protocol", p.get("protocol").and_then(Value::as_str).unwrap_or("udp"));
+            ser.append_pair("auth", p.get("auth-str").and_then(Value::as_str).unwrap_or(""));
+            ser.append_pair("upmbps", &extract_int(p.get("up"), 50).to_string());
+            ser.append_pair("downmbps", &extract_int(p.get("down"), 50).to_string());
+            if let Some(sni) = p.get("sni").and_then(Value::as_str) { ser.append_pair("peer", sni); }
+            if let Some(ins) = p.get("skip-cert-verify").and_then(Value::as_bool) { ser.append_pair("insecure", if ins { "1" } else { "0" }); }
+            if let Some(mport) = p.get("ports").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("mport", mport); }
+            if let Some(obfs) = p.get("obfs").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("obfs", obfs); }
+            Some(format!("hysteria://{hp}?{}#{rem_enc}", ser.finish()))
+        }
+        "naive" => {
+            // naive+quic:// 或 naive+https://
+            let scheme = if p.get("quic").and_then(Value::as_bool).unwrap_or(false) { "naive+quic" } else { "naive+https" };
+            let u = p.get("username").and_then(Value::as_str).unwrap_or("");
+            let pw = p.get("password").and_then(Value::as_str).unwrap_or("");
+            let auth = if !u.is_empty() && !pw.is_empty() {
+                format!("{}:{}@", pct_encode(u), pct_encode(pw))
+            } else if !u.is_empty() {
+                format!("{}@", pct_encode(u))
+            } else {
+                String::new()
+            };
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(sni) = p.get("sni").or_else(|| p.get("servername")).and_then(Value::as_str) { ser.append_pair("sni", sni); }
+            if let Some(cc) = p.get("quic-congestion-control").and_then(Value::as_str) { ser.append_pair("quic_congestion_control", cc); }
+            let q = ser.finish();
+            Some(if q.is_empty() { format!("{scheme}://{auth}{hp}#{rem_enc}") } else { format!("{scheme}://{auth}{hp}?{q}#{rem_enc}") })
+        }
+        "anytls" => {
+            let pw = pct_encode(p.get("password").and_then(Value::as_str).unwrap_or(""));
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(sni) = p.get("sni").and_then(Value::as_str) { ser.append_pair("sni", sni); }
+            if let Some(ins) = p.get("skip-cert-verify").and_then(Value::as_bool) { ser.append_pair("insecure", if ins { "1" } else { "0" }); }
+            if let Some(fp) = p.get("client-fingerprint").and_then(Value::as_str) { ser.append_pair("fp", fp); }
+            let q = ser.finish();
+            Some(if q.is_empty() { format!("anytls://{pw}@{hp}#{rem_enc}") } else { format!("anytls://{pw}@{hp}?{q}#{rem_enc}") })
+        }
+        "mieru" => {
+            // Mieru 格式：mierus://user:pass@host?profile=default&port=...&protocol=...
+            let u = p.get("username").and_then(Value::as_str).unwrap_or("");
+            let pw = p.get("password").and_then(Value::as_str).unwrap_or("");
+            if u.is_empty() || pw.is_empty() { return None; }
+            let host = if server.contains(':') && !server.starts_with('[') { format!("[{server}]") } else { server.to_string() };
+            // 从 x-port-bindings 重建完整绑定列表，回退到单个 port/transport
+            let bindings: Vec<Value> = p.get("x-port-bindings")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let proto = p.get("transport").and_then(Value::as_str).unwrap_or("TCP").to_ascii_uppercase();
+                    vec![json!({"protocol": proto, "port": port_u})]
+                });
+            if bindings.is_empty() { return None; }
+            let mut params = vec![("profile".to_string(), "default".to_string())];
+            for binding in &bindings {
+                let Some(obj) = binding.as_object() else { return None; };
+                let proto = obj.get("protocol").and_then(Value::as_str).unwrap_or("TCP").to_ascii_uppercase();
+                if !matches!(proto.as_str(), "TCP" | "UDP") { return None; }
+                if let Some(bp) = obj.get("port").and_then(|v| v.as_i64()) {
+                    if !valid_port(bp) { return None; }
+                    params.push(("port".to_string(), bp.to_string()));
+                } else if let Some(br) = obj.get("portRange").and_then(Value::as_str) {
+                    params.push(("port".to_string(), br.to_string()));
+                } else { return None; }
+                params.push(("protocol".to_string(), proto));
+            }
+            for key in &[("multiplexing", "multiplexing"), ("handshake-mode", "handshake-mode")] {
+                if let Some(v) = p.get(key.0).and_then(Value::as_str) { params.push((key.1.to_string(), v.to_ascii_lowercase())); }
+            }
+            if let Some(tp) = p.get("traffic-pattern").and_then(Value::as_str) { params.push(("traffic-pattern".to_string(), tp.to_string())); }
+            if let Some(mtu) = p.get("mtu").and_then(|v| v.as_i64()) {
+                if mtu > 0 { params.push(("mtu".to_string(), mtu.to_string())); }
+            }
+            let query: String = params.iter().map(|(k, v)| format!("{}={}", pct_encode(k), pct_encode(v))).collect::<Vec<_>>().join("&");
+            Some(format!("mierus://{}:{}@{host}?{query}#{rem_enc}", pct_encode(u), pct_encode(pw)))
+        }
+        "masque" => {
+            // MASQUE 格式：masque://host:port?publicKey=...&privateKey=...&ip=...
+            let priv_k = p.get("private-key").and_then(Value::as_str)?;
+            let pub_k = p.get("public-key").and_then(Value::as_str)?;
+            if priv_k.is_empty() || pub_k.is_empty() { return None; }
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("publicKey", pub_k);
+            ser.append_pair("privateKey", priv_k);
+            ser.append_pair("ip", p.get("ip").and_then(Value::as_str).unwrap_or("172.16.0.2"));
+            ser.append_pair("udp", if p.get("udp").and_then(Value::as_bool).unwrap_or(true) { "1" } else { "0" });
+            if let Some(ip6) = p.get("ipv6").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("ipv6", ip6); }
+            if let Some(sni) = p.get("sni").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("sni", sni); }
+            if let Some(mtu) = p.get("mtu").and_then(|v| v.as_i64()) { ser.append_pair("mtu", &mtu.to_string()); }
+            if let Some(dns) = p.get("dns") {
+                let dns_str = if let Some(arr) = dns.as_array() {
+                    arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")
+                } else { dns.as_str().unwrap_or("").to_string() };
+                if !dns_str.is_empty() { ser.append_pair("dns", &dns_str); }
+            }
+            Some(format!("masque://{hp}?{}#{rem_enc}", ser.finish()))
         }
         "wireguard" => {
             let priv_k = p.get("private-key").and_then(Value::as_str)?;
@@ -248,6 +514,15 @@ pub fn mihomo_proxy_to_share_link(p: &IndexMap<String, Value>, name: &str) -> Op
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
             ser.append_pair("publickey", pub_k);
             ser.append_pair("address", &addrs.join(","));
+            ser.append_pair("udp", if p.get("udp").and_then(Value::as_bool).unwrap_or(true) { "true" } else { "false" });
+            if let Some(psk) = p.get("preshared-key").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("presharedkey", psk); }
+            if let Some(mtu) = p.get("mtu").and_then(|v| v.as_i64()) { ser.append_pair("mtu", &mtu.to_string()); }
+            if let Some(dns) = p.get("dns") {
+                let dns_str = if let Some(arr) = dns.as_array() {
+                    arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")
+                } else { dns.as_str().unwrap_or("").to_string() };
+                if !dns_str.is_empty() { ser.append_pair("dns", &dns_str); }
+            }
             Some(format!("wireguard://{}@{hp}/?{}#{rem_enc}", pct_encode(priv_k), ser.finish()))
         }
         _ => None,
@@ -270,7 +545,8 @@ pub fn proxy_dict_to_singbox_outbound(p: &IndexMap<String, Value>, tag: &str, de
     let t = p.get("type")?.as_str()?.to_ascii_lowercase();
     let server = p.get("server")?.as_str()?.to_string();
     let port = extract_int(p.get("port"), 0);
-    if !valid_port(port) || matches!(t.as_str(), "masque" | "wireguard") { return None; }
+    // masque 走 endpoint 而非 outbound，仍拒绝；wireguard 在 match 分支里处理
+    if !valid_port(port) || t == "masque" { return None; }
 
     let mut ob = Map::new();
     ob.insert("tag".into(), Value::String(tag.into()));
@@ -281,13 +557,98 @@ pub fn proxy_dict_to_singbox_outbound(p: &IndexMap<String, Value>, tag: &str, de
         let mut tls = Map::new();
         tls.insert("enabled".into(), Value::Bool(true));
         tls.insert("server_name".into(), Value::String(p.get("servername").or_else(|| p.get("sni")).and_then(Value::as_str).unwrap_or(&server).into()));
-        tls.insert("insecure".into(), Value::Bool(p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(default_insecure)));
+        tls.insert("insecure".into(), Value::Bool(p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) || default_insecure));
         if let Some(r) = p.get("reality-opts").and_then(Value::as_object) {
             let fp = p.get("client-fingerprint").and_then(Value::as_str).unwrap_or("chrome");
             tls.insert("utls".into(), json!({"enabled": true, "fingerprint": fp}));
             tls.insert("reality".into(), json!({"enabled": true, "public_key": r.get("public-key").and_then(Value::as_str).unwrap_or(""), "short_id": r.get("short-id").and_then(Value::as_str).unwrap_or("")}));
         }
         Value::Object(tls)
+    };
+    
+    // sing-box 不支持 xhttp / mkcp 等传输层：直接判为无法转换，
+    // 避免静默退化成裸 TCP 去测（会得到“超时”而不是“不支持”）
+    let net0 = p.get("network").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    if !net0.is_empty()
+        && !matches!(
+            net0.as_str(),
+            "tcp" | "raw" | "ws" | "grpc" | "http" | "h2" | "httpupgrade" | "quic"
+        )
+    {
+        return None;
+    }
+
+    let build_transport = || -> Option<Value> {
+        let net = p.get("network").and_then(Value::as_str).unwrap_or("tcp").to_ascii_lowercase();
+        match net.as_str() {
+            "ws" => {
+                let ws = p.get("ws-opts").and_then(Value::as_object).cloned().unwrap_or_default();
+                if ws.get("v2ray-http-upgrade").and_then(Value::as_bool).unwrap_or(false) {
+                    let mut tr = Map::new();
+                    tr.insert("type".into(), Value::String("httpupgrade".into()));
+                    tr.insert("path".into(), Value::String(ws.get("path").and_then(Value::as_str).unwrap_or("/").into()));
+                    if let Some(headers) = ws.get("headers").and_then(Value::as_object) {
+                        if let Some(host) = headers.get("Host").and_then(Value::as_str) {
+                            tr.insert("host".into(), Value::String(host.into()));
+                        }
+                    }
+                    Some(Value::Object(tr))
+                } else {
+                    let mut tr = Map::new();
+                    tr.insert("type".into(), Value::String("ws".into()));
+                    tr.insert("path".into(), Value::String(ws.get("path").and_then(Value::as_str).unwrap_or("/").into()));
+                    if let Some(headers) = ws.get("headers").and_then(Value::as_object) {
+                        tr.insert("headers".into(), Value::Object(headers.clone()));
+                    }
+                    Some(Value::Object(tr))
+                }
+            },
+            "grpc" => {
+                let grpc = p.get("grpc-opts").and_then(Value::as_object).cloned().unwrap_or_default();
+                let mut tr = Map::new();
+                tr.insert("type".into(), Value::String("grpc".into()));
+                tr.insert("service_name".into(), Value::String(grpc.get("grpc-service-name").and_then(Value::as_str).unwrap_or("").into()));
+                Some(Value::Object(tr))
+            },
+            "http" | "h2" => {
+                let opts = if net == "h2" { p.get("h2-opts") } else { p.get("http-opts") }
+                    .and_then(Value::as_object).cloned().unwrap_or_default();
+                let path = if net == "h2" {
+                    opts.get("path").and_then(Value::as_str).unwrap_or("/").to_string()
+                } else {
+                    match opts.get("path") {
+                        Some(arr) if arr.is_array() => arr.as_array().and_then(|a| a.iter().filter_map(Value::as_str).next()).unwrap_or("/").to_string(),
+                        Some(v) => v.as_str().unwrap_or("/").to_string(),
+                        None => "/".to_string(),
+                    }
+                };
+                let mut tr = Map::new();
+                tr.insert("type".into(), Value::String("http".into()));
+                tr.insert("path".into(), Value::String(path));
+                if let Some(host) = opts.get("host") {
+                    tr.insert("host".into(), host.clone());
+                } else if net == "http" {
+                    if let Some(headers) = opts.get("headers").and_then(Value::as_object) {
+                        if let Some(host_h) = headers.get("Host") {
+                            tr.insert("host".into(), host_h.clone());
+                        }
+                    }
+                }
+                Some(Value::Object(tr))
+            },
+            "httpupgrade" => {
+                let hu = p.get("httpupgrade-opts").and_then(Value::as_object).cloned().unwrap_or_default();
+                let mut tr = Map::new();
+                tr.insert("type".into(), Value::String("httpupgrade".into()));
+                tr.insert("path".into(), Value::String(hu.get("path").and_then(Value::as_str).unwrap_or("/").into()));
+                if let Some(host) = hu.get("host").and_then(Value::as_str) {
+                    tr.insert("host".into(), Value::String(host.into()));
+                }
+                Some(Value::Object(tr))
+            },
+            "quic" => Some(json!({"type": "quic"})),
+            _ => None,
+        }
     };
 
     match t.as_str() {
@@ -297,19 +658,64 @@ pub fn proxy_dict_to_singbox_outbound(p: &IndexMap<String, Value>, tag: &str, de
             ob.insert("security".into(), json!(p.get("cipher").and_then(Value::as_str).unwrap_or("auto")));
             ob.insert("alter_id".into(), Value::from(extract_int(p.get("alterId"), 0)));
             if p.get("tls").and_then(Value::as_bool).unwrap_or(false) { ob.insert("tls".into(), build_tls()); }
+            if let Some(tr) = build_transport() { ob.insert("transport".into(), tr); }
         }
         "vless" => {
             ob.insert("type".into(), Value::String("vless".into()));
             ob.insert("uuid".into(), p.get("uuid")?.clone());
             if let Some(f) = p.get("flow") { ob.insert("flow".into(), f.clone()); }
             if p.get("tls").and_then(Value::as_bool).unwrap_or(false) { ob.insert("tls".into(), build_tls()); }
+            if let Some(tr) = build_transport() { ob.insert("transport".into(), tr); }
         }
-        "trojan" => { ob.insert("type".into(), Value::String("trojan".into())); ob.insert("password".into(), p.get("password")?.clone()); ob.insert("tls".into(), build_tls()); }
+        "trojan" => {
+            ob.insert("type".into(), Value::String("trojan".into()));
+            ob.insert("password".into(), p.get("password")?.clone());
+            ob.insert("tls".into(), build_tls());
+            if let Some(tr) = build_transport() { ob.insert("transport".into(), tr); }
+        }
         "ss" => { ob.insert("type".into(), Value::String("shadowsocks".into())); ob.insert("method".into(), p.get("cipher")?.clone()); ob.insert("password".into(), p.get("password")?.clone()); }
         "hysteria2" => { ob.insert("type".into(), Value::String("hysteria2".into())); ob.insert("password".into(), p.get("password")?.clone()); ob.insert("tls".into(), build_tls()); }
         "tuic" => { ob.insert("type".into(), Value::String("tuic".into())); ob.insert("uuid".into(), p.get("uuid")?.clone()); ob.insert("password".into(), json!(p.get("password").and_then(Value::as_str).unwrap_or(""))); ob.insert("tls".into(), build_tls()); }
         "anytls" => { ob.insert("type".into(), Value::String("anytls".into())); ob.insert("password".into(), p.get("password")?.clone()); ob.insert("tls".into(), build_tls()); }
-        "socks5" | "socks" => { ob.insert("type".into(), Value::String("socks".into())); ob.insert("version".into(), Value::String("5".into())); }
+        "socks5" | "socks" => {
+            ob.insert("type".into(), Value::String("socks".into()));
+            ob.insert("version".into(), Value::String("5".into()));
+            if let Some(u) = p.get("username").filter(|v| !v.is_null()) { ob.insert("username".into(), u.clone()); }
+            if let Some(pw) = p.get("password").filter(|v| !v.is_null()) { ob.insert("password".into(), pw.clone()); }
+        }
+        // WireGuard：sing-box 旧式 outbound 格式（server/server_port 已在 ob 中）
+        "wireguard" => {
+            let raw_addrs = wireguard_addresses(p);
+            if raw_addrs.is_empty() { return None; }
+            let priv_k = p.get("private-key").and_then(Value::as_str).unwrap_or("");
+            let pub_k = p.get("public-key").and_then(Value::as_str).unwrap_or("");
+            if priv_k.is_empty() || pub_k.is_empty() { return None; }
+            // sing-box wireguard outbound 要求 local_address 为 CIDR 格式
+            let addresses: Vec<Value> = raw_addrs.iter().map(|a| {
+                let s = a.trim();
+                if s.contains('/') { return Value::String(s.to_string()); }
+                use std::net::IpAddr;
+                let cidr = match s.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(_)) => format!("{s}/32"),
+                    Ok(IpAddr::V6(_)) => format!("{s}/128"),
+                    Err(_) => s.to_string(),
+                };
+                Value::String(cidr)
+            }).collect();
+            ob.insert("type".into(), Value::String("wireguard".into()));
+            ob.insert("local_address".into(), Value::Array(addresses));
+            ob.insert("private_key".into(), Value::String(priv_k.into()));
+            ob.insert("peer_public_key".into(), Value::String(pub_k.into()));
+            if let Some(psk) = p.get("preshared-key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                ob.insert("pre_shared_key".into(), Value::String(psk.into()));
+            }
+            if let Some(res) = p.get("reserved").and_then(Value::as_array) {
+                ob.insert("reserved".into(), Value::Array(res.clone()));
+            }
+            if let Some(mtu) = p.get("mtu").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))) {
+                ob.insert("mtu".into(), Value::from(mtu));
+            }
+        }
         _ => return None,
     }
     Some(Value::Object(ob))
@@ -321,7 +727,11 @@ pub fn proxy_dict_to_xray_outbound(p: &IndexMap<String, Value>, tag: &str, defau
     let port = extract_int(p.get("port"), 0);
     if !valid_port(port) { return None; }
     let mut stream = Map::new();
-    stream.insert("network".into(), Value::String(p.get("network").and_then(Value::as_str).unwrap_or("tcp").to_ascii_lowercase()));
+    let net = p.get("network").and_then(Value::as_str).unwrap_or("tcp").to_ascii_lowercase();
+    let net_norm = if net == "h2" { "http" } else if net == "mkcp" || net == "kcp" { "kcp" } else { net.as_str() };
+    stream.insert("network".into(), Value::String(net_norm.to_string()));
+    
+    // TLS/Reality 配置
     if p.get("tls").and_then(Value::as_bool).unwrap_or(false) || t == "trojan" {
         if let Some(r) = p.get("reality-opts").and_then(Value::as_object) {
             stream.insert("security".into(), Value::String("reality".into()));
@@ -334,16 +744,227 @@ pub fn proxy_dict_to_xray_outbound(p: &IndexMap<String, Value>, tag: &str, defau
         } else {
             let mut tls_set = Map::new();
             tls_set.insert("serverName".into(), Value::String(p.get("servername").or_else(|| p.get("sni")).and_then(Value::as_str).unwrap_or(&server).into()));
-            if p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(default_insecure) { tls_set.insert("allowInsecure".into(), Value::Bool(true)); }
+            if p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) || default_insecure { tls_set.insert("allowInsecure".into(), Value::Bool(true)); }
             stream.insert("security".into(), Value::String("tls".into()));
             stream.insert("tlsSettings".into(), Value::Object(tls_set));
         }
     }
+    
+    // 传输层字段构建（P0 修复核心）
+    match net.as_str() {
+        "ws" => {
+            if let Some(ws) = p.get("ws-opts").and_then(Value::as_object) {
+                if ws.get("v2ray-http-upgrade").and_then(Value::as_bool).unwrap_or(false) {
+                    // HTTP Upgrade 伪装
+                    let mut hu_set = Map::new();
+                    hu_set.insert("path".into(), Value::String(ws.get("path").and_then(Value::as_str).unwrap_or("/").into()));
+                    if let Some(headers) = ws.get("headers").and_then(Value::as_object) {
+                        if let Some(host) = headers.get("Host").and_then(Value::as_str) {
+                            hu_set.insert("host".into(), Value::String(host.into()));
+                        }
+                    }
+                    stream.insert("network".into(), Value::String("httpupgrade".into()));
+                    stream.insert("httpupgradeSettings".into(), Value::Object(hu_set));
+                } else {
+                    // 标准 WebSocket
+                    let mut ws_set = Map::new();
+                    ws_set.insert("path".into(), Value::String(ws.get("path").and_then(Value::as_str).unwrap_or("/").into()));
+                    if let Some(headers) = ws.get("headers").and_then(Value::as_object) {
+                        ws_set.insert("headers".into(), Value::Object(headers.clone()));
+                    }
+                    if let Some(ed) = ws.get("max-early-data") {
+                        if let Some(ed_int) = ed.as_i64().or_else(|| ed.as_str().and_then(|s| s.parse::<i64>().ok())) {
+                            ws_set.insert("maxEarlyData".into(), Value::from(ed_int));
+                        }
+                    }
+                    if let Some(hdr_name) = ws.get("early-data-header-name").and_then(Value::as_str) {
+                        ws_set.insert("earlyDataHeaderName".into(), Value::String(hdr_name.into()));
+                    }
+                    stream.insert("wsSettings".into(), Value::Object(ws_set));
+                }
+            }
+        },
+        "grpc" => {
+            if let Some(grpc) = p.get("grpc-opts").and_then(Value::as_object) {
+                let mut grpc_set = Map::new();
+                grpc_set.insert("serviceName".into(), Value::String(grpc.get("grpc-service-name").and_then(Value::as_str).unwrap_or("").into()));
+                stream.insert("grpcSettings".into(), Value::Object(grpc_set));
+            }
+        },
+        "h2" => {
+            if let Some(h2) = p.get("h2-opts").and_then(Value::as_object) {
+                let mut h2_set = Map::new();
+                h2_set.insert("path".into(), Value::String(h2.get("path").and_then(Value::as_str).unwrap_or("/").into()));
+                if let Some(host) = h2.get("host") {
+                    h2_set.insert("host".into(), host.clone());
+                }
+                stream.insert("httpSettings".into(), Value::Object(h2_set));
+            }
+        },
+        "httpupgrade" => {
+            if let Some(hu) = p.get("httpupgrade-opts").and_then(Value::as_object) {
+                let mut hu_set = Map::new();
+                hu_set.insert("path".into(), Value::String(hu.get("path").and_then(Value::as_str).unwrap_or("/").into()));
+                if let Some(host) = hu.get("host").and_then(Value::as_str) {
+                    hu_set.insert("host".into(), Value::String(host.into()));
+                }
+                stream.insert("httpupgradeSettings".into(), Value::Object(hu_set));
+            }
+        },
+        "xhttp" => {
+            if let Some(xh) = p.get("xhttp-opts").and_then(Value::as_object) {
+                let mut xh_set = Map::new();
+                xh_set.insert("path".into(), Value::String(xh.get("path").and_then(Value::as_str).unwrap_or("/").into()));
+                if let Some(host) = xh.get("host").and_then(Value::as_str) {
+                    xh_set.insert("host".into(), Value::String(host.into()));
+                }
+                if let Some(mode) = xh.get("mode").and_then(Value::as_str) {
+                    xh_set.insert("mode".into(), Value::String(mode.into()));
+                }
+                if let Some(extra) = xh.get("extra") {
+                    xh_set.insert("extra".into(), extra.clone());
+                }
+                stream.insert("xhttpSettings".into(), Value::Object(xh_set));
+            }
+        },
+        _ => {}
+    }
     match t.as_str() {
-        "vless" => Some(json!({"tag": tag, "protocol": "vless", "settings": {"vnext": [{"address": server, "port": port, "users": [{"id": p.get("uuid").and_then(Value::as_str).unwrap_or(""), "encryption": p.get("encryption").and_then(Value::as_str).unwrap_or("none")}]}]}, "streamSettings": stream})),
+        "vless" => {
+            let user = json!({
+                "id": p.get("uuid").and_then(Value::as_str).unwrap_or(""),
+                "encryption": p.get("encryption").and_then(Value::as_str).unwrap_or("none"),
+                "flow": p.get("flow").and_then(Value::as_str).unwrap_or(""),
+            });
+            Some(json!({"tag": tag, "protocol": "vless", "settings": {"vnext": [{"address": server, "port": port, "users": [user]}]}, "streamSettings": stream}))
+        },
         "vmess" => Some(json!({"tag": tag, "protocol": "vmess", "settings": {"vnext": [{"address": server, "port": port, "users": [{"id": p.get("uuid").and_then(Value::as_str).unwrap_or(""), "alterId": extract_int(p.get("alterId"), 0), "security": p.get("cipher").and_then(Value::as_str).unwrap_or("auto")}]}]}, "streamSettings": stream})),
         "trojan" => Some(json!({"tag": tag, "protocol": "trojan", "settings": {"servers": [{"address": server, "port": port, "password": p.get("password").and_then(Value::as_str).unwrap_or("")}]}, "streamSettings": stream})),
         "ss" if !p.contains_key("plugin") => Some(json!({"tag": tag, "protocol": "shadowsocks", "settings": {"servers": [{"address": server, "port": port, "method": p.get("cipher").and_then(Value::as_str).unwrap_or(""), "password": p.get("password").and_then(Value::as_str).unwrap_or("")}]}})),
+        // P2 新增：Hysteria2 → Xray 的 "hysteria" protocol（version:2）
+        // salamander obfs 通过 finalmask 传递；其他 obfs 类型不支持
+        "hysteria2" => {
+            let obfs = p.get("obfs").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+            let obfs_pwd = p.get("obfs-password").and_then(Value::as_str).unwrap_or("");
+            if !obfs.is_empty() && obfs != "salamander" { return None; }
+            let password = p.get("password").and_then(Value::as_str).unwrap_or("");
+            if password.is_empty() { return None; }
+            let sni = p.get("sni").or_else(|| p.get("servername")).and_then(Value::as_str).unwrap_or(&server);
+            let mut tls_set = Map::new();
+            tls_set.insert("serverName".into(), Value::String(sni.into()));
+            tls_set.insert("alpn".into(), json!(["h3"]));
+            if p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) || default_insecure {
+                tls_set.insert("allowInsecure".into(), Value::Bool(true));
+            }
+            let mut stream_cfg = json!({
+                "network": "hysteria",
+                "hysteriaSettings": {"version": 2, "auth": password},
+                "security": "tls",
+                "tlsSettings": tls_set,
+            });
+            if obfs == "salamander" && !obfs_pwd.is_empty() {
+                stream_cfg["finalmask"] = json!({
+                    "udp": [{"type": "salamander", "settings": {"password": obfs_pwd}}],
+                    "quicParams": {"congestion": "bbr"},
+                });
+            }
+            Some(json!({"tag": tag, "protocol": "hysteria", "settings": {"version": 2, "address": server, "port": port}, "streamSettings": stream_cfg}))
+        },
+        _ => None,
+    }
+}
+
+/// 确保 IP 地址带有 CIDR 前缀标记（Python 原版 _ensure_cidr）
+/// 若已有前缀则原样返回，否则 IPv4 补 /32、IPv6 补 /128
+#[allow(dead_code)]
+fn ensure_cidr(addr: &str) -> String {
+    let s = addr.trim();
+    if s.contains('/') { return s.to_string(); }
+    use std::net::IpAddr;
+    match s.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => format!("{s}/32"),
+        Ok(IpAddr::V6(_)) => format!("{s}/128"),
+        Err(_) => s.to_string(),
+    }
+}
+
+/// 生成 sing-box 1.11+ 的 WireGuard endpoint 或 1.15+ 的 MASQUE-client endpoint 配置。
+/// 对应 Python 原版 proxy_dict_to_singbox_endpoint。
+/// 返回的 JSON 对象应放入 sing-box 配置的 "endpoints" 数组而非 "outbounds" 数组。
+#[allow(dead_code)]
+pub fn proxy_dict_to_singbox_endpoint(p: &IndexMap<String, Value>, tag: &str) -> Option<Value> {
+    let t = p.get("type")?.as_str()?.to_ascii_lowercase();
+    let server = p.get("server")?.as_str()?.trim().to_string();
+    let port = extract_int(p.get("port"), 0);
+    if server.is_empty() || !valid_port(port) { return None; }
+
+    match t.as_str() {
+        // WireGuard endpoint（sing-box 1.11+）
+        "wireguard" => {
+            let priv_key = p.get("private-key").and_then(Value::as_str)?;
+            let pub_key = p.get("public-key").and_then(Value::as_str)?;
+            let raw_addrs = wireguard_addresses(p);
+            if raw_addrs.is_empty() { return None; }
+            // sing-box endpoint 要求 CIDR 格式
+            let addresses: Vec<Value> = raw_addrs.iter().map(|a| Value::String(ensure_cidr(a))).collect();
+            let mut peer = Map::new();
+            peer.insert("address".into(), Value::String(server.clone()));
+            peer.insert("port".into(), Value::from(port));
+            peer.insert("public_key".into(), Value::String(pub_key.into()));
+            peer.insert("allowed_ips".into(), json!(["0.0.0.0/0", "::/0"]));
+            if let Some(psk) = p.get("preshared-key").and_then(Value::as_str) {
+                peer.insert("pre_shared_key".into(), Value::String(psk.into()));
+            }
+            if let Some(res) = p.get("reserved").and_then(Value::as_array) {
+                peer.insert("reserved".into(), Value::Array(res.clone()));
+            }
+            let mut ep = Map::new();
+            ep.insert("type".into(), Value::String("wireguard".into()));
+            ep.insert("tag".into(), Value::String(tag.into()));
+            ep.insert("address".into(), Value::Array(addresses));
+            ep.insert("private_key".into(), Value::String(priv_key.into()));
+            ep.insert("peers".into(), json!([peer]));
+            if let Some(mtu) = p.get("mtu") {
+                if let Some(m) = mtu.as_i64().or_else(|| mtu.as_str().and_then(|s| s.parse().ok())) {
+                    ep.insert("mtu".into(), Value::from(m));
+                }
+            }
+            Some(Value::Object(ep))
+        },
+        // MASQUE-client endpoint（sing-box 1.15+）
+        "masque" => {
+            let sni = p.get("sni").or_else(|| p.get("servername"))
+                .and_then(Value::as_str)
+                .unwrap_or("zt-masque.cloudflareclient.com");
+            let mut tls = Map::new();
+            tls.insert("enabled".into(), Value::Bool(true));
+            tls.insert("server_name".into(), Value::String(sni.into()));
+            tls.insert("alpn".into(), json!(["h3"]));
+            if p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) {
+                tls.insert("insecure".into(), Value::Bool(true));
+            }
+            if let Some(pcs) = p.get("x-pcs").and_then(Value::as_str) {
+                tls.insert("certificate_sha256".into(), json!([pcs]));
+            }
+            let mtu = p.get("mtu").and_then(|v| v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(1280);
+            let mut ep = Map::new();
+            ep.insert("type".into(), Value::String("masque-client".into()));
+            ep.insert("tag".into(), Value::String(tag.into()));
+            ep.insert("server".into(), Value::String(server));
+            ep.insert("server_port".into(), Value::from(port));
+            ep.insert("version".into(), Value::from(3i64));
+            ep.insert("mtu".into(), Value::from(mtu));
+            ep.insert("tls".into(), Value::Object(tls));
+            if let Some(u) = p.get("username").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                ep.insert("username".into(), Value::String(u.into()));
+            }
+            if let Some(pw) = p.get("password").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                ep.insert("password".into(), Value::String(pw.into()));
+            }
+            Some(Value::Object(ep))
+        },
         _ => None,
     }
 }

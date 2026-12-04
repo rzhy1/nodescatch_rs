@@ -1,5 +1,5 @@
 use crate::converter::{build_proxy_name_lookup, find_dialer_target};
-use crate::model::{NodeRecord, RESULT_CONFIG_INVALID, RESULT_TIMEOUT};
+use crate::model::NodeRecord;
 use rayon::prelude::*;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,21 +38,34 @@ fn compute_fingerprint(
     idx: usize, nodes: &[NodeRecord],
     g: &HashMap<String, usize>, sc: &HashMap<(String, String), usize>,
     visiting: &mut HashSet<usize>,
-) -> String {
-    let n = &nodes[idx];
+) -> Option<String> {
+    let n = nodes.get(idx)?;
+    let mut proto = n.proto_type.trim().to_ascii_lowercase();
+    if proto == "socks" { proto = "socks5".into(); }
+    let server = normalize_server(&n.server);
+    // 缺少协议/服务器/端口属于残缺节点：原版 py 工具会直接保留、不参与去重。
+    // 这里保持一致，避免把大量残缺节点归一成同一个指纹而误删。
+    if proto.is_empty() || server.is_empty() || n.port == 0 { return None; }
+
     let mut obj = Map::new();
     for (k, v) in &n.proxy_dict {
         if !IGNORED_KEYS.contains(&k.to_ascii_lowercase().as_str()) && !v.is_null() {
             obj.insert(k.clone(), v.clone());
         }
     }
-    let mut proto = n.proto_type.to_ascii_lowercase();
-    if proto == "socks" { proto = "socks5".into(); }
     obj.insert("type".into(), Value::String(proto.clone()));
-    obj.insert("server".into(), Value::String(normalize_server(&n.server)));
+    obj.insert("server".into(), Value::String(server));
     obj.insert("port".into(), Value::from(n.port));
-    if let Some(Value::String(s)) = obj.remove("sni").or_else(|| obj.remove("servername")) {
-        if !s.trim().is_empty() { obj.insert("sni".into(), Value::String(normalize_server(&s))); }
+    // 统一 SNI / servername：两者同时存在时都要移除，按 py 的规则优先取 sni
+    let sni_val = obj.remove("sni");
+    let srv_val = obj.remove("servername");
+    let merged_sni = [sni_val, srv_val]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+        .find(|s| !s.is_empty());
+    if let Some(s) = merged_sni {
+        obj.insert("sni".into(), Value::String(normalize_server(&s)));
     }
     if proto == "ss" {
         if let Some(c) = obj.get("cipher").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()) {
@@ -60,19 +73,21 @@ fn compute_fingerprint(
         }
     }
     if let Some(Value::String(dp)) = obj.get("dialer-proxy").cloned() {
-        let dp_trim = dp.trim();
+        let dp_trim = dp.trim().to_string();
         if !dp_trim.is_empty() {
-            if let Some(d_i) = find_dialer_target(n, dp_trim, g, sc) {
+            if let Some(d_i) = find_dialer_target(n, &dp_trim, g, sc) {
                 if d_i != idx && visiting.insert(idx) {
                     let dep_fp = compute_fingerprint(d_i, nodes, g, sc, visiting);
                     visiting.remove(&idx);
-                    obj.remove("dialer-proxy");
-                    obj.insert("x-dialer-fp".into(), Value::String(dep_fp));
+                    if let Some(dep_fp) = dep_fp {
+                        obj.remove("dialer-proxy");
+                        obj.insert("x-dialer-fp".into(), Value::String(dep_fp));
+                    }
                 }
             }
         }
     }
-    serde_json::to_string(&canonicalize_value(&Value::Object(obj), None)).unwrap_or_default()
+    serde_json::to_string(&canonicalize_value(&Value::Object(obj), None)).ok()
 }
 
 pub fn deduplicate_nodes(nodes: &mut Vec<NodeRecord>, visible_indices: &[usize]) -> usize {
@@ -83,7 +98,7 @@ pub fn deduplicate_nodes(nodes: &mut Vec<NodeRecord>, visible_indices: &[usize])
     let fps: Vec<Option<String>> = (0..nodes.len()).into_par_iter().map(|i| {
         if !visible_set.contains(&i) { return None; }
         let mut visiting = HashSet::new();
-        Some(compute_fingerprint(i, nodes, &global_map, &scoped_map, &mut visiting))
+        compute_fingerprint(i, nodes, &global_map, &scoped_map, &mut visiting)
     }).collect();
 
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -157,21 +172,4 @@ pub fn count_dependent_nodes(nodes: &[NodeRecord], removed_indices: &HashSet<usi
         { cnt += 1; }
     }
     cnt
-}
-
-pub fn remove_invalid_nodes(nodes: &mut Vec<NodeRecord>, visible_indices: &[usize]) -> (usize, usize) {
-    let visible_set: HashSet<usize> = visible_indices.iter().copied().collect();
-    let mut kept = Vec::with_capacity(nodes.len());
-    let mut rm_timeout = 0usize;
-    let mut rm_config = 0usize;
-    for (idx, n) in std::mem::take(nodes).into_iter().enumerate() {
-        if !visible_set.contains(&idx) { kept.push(n); continue; }
-        if n.delay == Some(RESULT_TIMEOUT) { rm_timeout += 1; continue; }
-        if n.delay == Some(RESULT_CONFIG_INVALID) || (n.delay.is_none() && n.speed == Some(RESULT_CONFIG_INVALID as f64)) {
-            rm_config += 1; continue;
-        }
-        kept.push(n);
-    }
-    *nodes = kept;
-    (rm_timeout, rm_config)
 }

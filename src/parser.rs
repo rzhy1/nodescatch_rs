@@ -528,6 +528,46 @@ pub fn set_wireguard_address_fields(proxy: &mut IndexMap<String, Value>, address
     }
 }
 
+/// 从 ws path 中剥离 `?ed=N`，并返回 early-data 长度
+fn split_path_early_data(path: &str) -> (String, Option<String>) {
+    if let Some((p, q)) = path.split_once('?') {
+        let ed = q.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            if k.eq_ignore_ascii_case("ed") { Some(v.to_string()) } else { None }
+        });
+        (p.to_string(), ed)
+    } else {
+        (path.to_string(), None)
+    }
+}
+
+fn apply_ws_opts(
+    ws: &mut serde_json::Map<String, Value>,
+    path: &str,
+    host: &str,
+    ed: Option<&str>,
+    eh: Option<&str>,
+) {
+    let (clean_path, path_ed) = split_path_early_data(path);
+    ws.insert(
+        "path".into(),
+        Value::String(if clean_path.is_empty() { "/".into() } else { clean_path }),
+    );
+    if let Some(ed) = ed.map(str::to_string).or(path_ed) {
+        if let Ok(n) = ed.trim().parse::<u32>() {
+            ws.insert("max-early-data".into(), Value::from(n));
+        }
+    }
+    if let Some(eh) = eh.filter(|s| !s.trim().is_empty()) {
+        ws.insert("early-data-header-name".into(), Value::String(eh.trim().into()));
+    }
+    if !host.is_empty() {
+        let mut h = serde_json::Map::new();
+        h.insert("Host".into(), Value::String(host.to_string()));
+        ws.insert("headers".into(), Value::Object(h));
+    }
+}
+
 fn supported_share_schemes() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| {
@@ -670,12 +710,13 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
                 proxy.insert("network".into(), Value::String(if net == "kcp" { "mkcp".into() } else { net.clone() }));
                 if net == "ws" {
                     let mut ws = serde_json::Map::new();
-                    ws.insert("path".into(), Value::String(if path.is_empty() { "/".into() } else { path }));
-                    if !host.is_empty() {
-                        let mut hdr = serde_json::Map::new();
-                        hdr.insert("Host".into(), Value::String(host));
-                        ws.insert("headers".into(), Value::Object(hdr));
-                    }
+                    apply_ws_opts(
+                        &mut ws,
+                        &path,
+                        &host,
+                        q_params.get("ed").map(String::as_str).or_else(|| obj.get("ed").and_then(Value::as_str)),
+                        q_params.get("eh").map(String::as_str).or_else(|| obj.get("eh").and_then(Value::as_str)),
+                    );
                     proxy.insert("ws-opts".into(), Value::Object(ws));
                 } else if net == "grpc" && !path.is_empty() {
                     let mut g = serde_json::Map::new();
@@ -752,12 +793,13 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
                 match net.as_str() {
                     "ws" => {
                         let mut ws = serde_json::Map::new();
-                        ws.insert("path".into(), Value::String(path));
-                        if !host.is_empty() {
-                            let mut h = serde_json::Map::new();
-                            h.insert("Host".into(), Value::String(host));
-                            ws.insert("headers".into(), Value::Object(h));
-                        }
+                        apply_ws_opts(
+                            &mut ws,
+                            &path,
+                            &host,
+                            params.get("ed").map(String::as_str),
+                            params.get("eh").map(String::as_str),
+                        );
                         proxy.insert("ws-opts".into(), Value::Object(ws));
                     }
                     "grpc" => {
@@ -966,6 +1008,38 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
             proxy.insert("udp".into(), Value::Bool(true));
             set_wireguard_address_fields(&mut proxy, &addrs);
             proxy.insert("remote-dns-resolve".into(), Value::Bool(true));
+            // 补齐 Cloudflare WARP 等链接常用参数
+            if let Some(psk) = params.get("presharedkey").or_else(|| params.get("pre-shared-key")) {
+                if !psk.trim().is_empty() {
+                    proxy.insert("pre-shared-key".into(), Value::String(psk.trim().into()));
+                }
+            }
+            if let Some(res) = params.get("reserved") {
+                let vals: Vec<Value> = res
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<u32>().ok())
+                    .map(Value::from)
+                    .collect();
+                if !vals.is_empty() {
+                    proxy.insert("reserved".into(), Value::Array(vals));
+                }
+            }
+            if let Some(mtu) = params.get("mtu").and_then(|s| s.trim().parse::<u32>().ok()) {
+                if mtu > 0 {
+                    proxy.insert("mtu".into(), Value::from(mtu));
+                }
+            }
+            if let Some(dns) = params.get("dns") {
+                let list: Vec<Value> = dns
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(|x| Value::String(x.to_string()))
+                    .collect();
+                if !list.is_empty() {
+                    proxy.insert("dns".into(), Value::Array(list));
+                }
+            }
         }
         "socks5" | "http" | "naive" => {
             let (raw_main, q_str) = main_part.split_once('?').unwrap_or((&main_part, ""));

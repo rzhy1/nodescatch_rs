@@ -3,10 +3,11 @@ use crate::converter::{
     sanitize_mihomo_proxy,
 };
 use crate::model::{
-    result_state_label, NodeRecord, ProviderItem, BLOCKED_REGION_CODES, MAX_SUB_BYTES,
-    RESULT_CONFIG_INVALID, RESULT_ENV_FAILED, RESULT_TIMEOUT, RESULT_UNSUPPORTED,
+    result_state_label, NodeRecord, ParseStats, ProviderItem, BLOCKED_REGION_CODES,
+    MAX_SUB_BYTES, RESULT_CONFIG_INVALID, RESULT_ENV_FAILED, RESULT_TIMEOUT, RESULT_UNSUPPORTED,
 };
 use crate::parser::{decode_subscription_bytes, parse_content_to_nodes};
+use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -21,6 +22,42 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+/// 错误模式匹配：将内核 stderr 文本重分类为 UNSUPPORTED 或 ENV_FAILED
+fn reclassify_error(stderr: &str, _core_type: &str) -> Option<(i64, String)> {
+    let lower = stderr.to_ascii_lowercase();
+    
+    // 明确的不支持特性错误（内核版本太旧或编译时未启用）
+    if lower.contains("xhttp") && (lower.contains("unknown") || lower.contains("unsupported") || lower.contains("migrated")) {
+        return Some((RESULT_UNSUPPORTED, "当前内核不支持 xhttp 传输（需 Xray >= 1.9.0 或 Mihomo >= 1.19.22）".into()));
+    }
+    if lower.contains("vless") && lower.contains("encryption") && (lower.contains("unknown") || lower.contains("unsupported")) {
+        return Some((RESULT_UNSUPPORTED, "当前内核不支持 VLESS 原生加密（需 Mihomo >= 1.19.34 或 Xray）".into()));
+    }
+    if (lower.contains("unknown") || lower.contains("unsupported")) && lower.contains("proxy type") {
+        return Some((RESULT_UNSUPPORTED, "当前内核不支持该协议类型".into()));
+    }
+    if lower.contains("http transport") && lower.contains("removed") {
+        return Some((RESULT_UNSUPPORTED, "Xray 已移除 HTTP(h2) 传输，请用 Mihomo/sing-box 测试".into()));
+    }
+    if lower.contains("reality only supports") {
+        return Some((RESULT_UNSUPPORTED, "Xray Reality 仅支持 TCP/XHTTP/gRPC 传输".into()));
+    }
+    if lower.contains("unknown cipher method") {
+        return Some((RESULT_UNSUPPORTED, "Xray 不支持该 SS 加密方式".into()));
+    }
+    if lower.contains("vless without tls") && lower.contains("prohibited") {
+        return Some((RESULT_UNSUPPORTED, "Xray 禁止公网使用无 TLS 的裸 VLESS".into()));
+    }
+    
+    // 环境依赖缺失错误（不是配置问题，是运行环境问题）
+    if lower.contains("cronet") && (lower.contains("cannot") || lower.contains("failed")) {
+        return Some((RESULT_ENV_FAILED, "缺少 libcronet 依赖库（sing-box naive 需要）".into()));
+    }
+    
+    // 未匹配任何已知模式，返回 None 保持原始 CONFIG_INVALID
+    None
+}
 
 #[derive(Debug, Clone)]
 pub enum ProbeEvent {
@@ -40,6 +77,11 @@ pub enum ProbeEvent {
     },
     UrlFetched { text: String },
     UrlError { err: String },
+    Imported {
+        nodes: Vec<NodeRecord>,
+        providers: Vec<ProviderItem>,
+        stats: ParseStats,
+    },
     ProviderStep { done: usize, total: usize, name: String },
     ProviderDone {
         nodes: Vec<NodeRecord>,
@@ -105,12 +147,20 @@ fn spawn_hidden_cmd(exe: &str, args: &[&str]) -> std::io::Result<Child> {
 
 async fn kill_child(child: &mut Child) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGTERM);
+    {
+        if let Some(pid) = child.id() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGTERM);
+            }
         }
+        let _ = tokio::time::timeout(Duration::from_millis(400), child.wait()).await;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    #[cfg(windows)]
+    {
+        // Windows 下直接终止，避免每批都要空等进程自然退出
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(400), child.wait()).await;
+    }
     let _ = child.kill().await;
 }
 
@@ -151,17 +201,22 @@ async fn wait_all_ports_ready(
         if token.is_cancelled() || matches!(child.try_wait(), Ok(Some(_))) {
             return false;
         }
-        let mut next = Vec::new();
-        for p in pending {
-            if tokio::time::timeout(
-                Duration::from_millis(50),
-                tokio::net::TcpStream::connect(("127.0.0.1", p)),
+        // 并发探测本轮所有端口：Windows 上连接未监听端口会等满 50ms 超时，
+        // 串行探测 100+ 端口会直接耗尽总超时，误判为内核启动失败。
+        let checks = pending.iter().map(|&p| async move {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(50),
+                    tokio::net::TcpStream::connect(("127.0.0.1", p)),
+                )
+                .await,
+                Ok(Ok(_))
             )
-            .await
-            .is_err()
-            {
-                next.push(p);
-            }
+        });
+        let results = futures_util::future::join_all(checks).await;
+        let mut next = Vec::new();
+        for (i, ok) in results.into_iter().enumerate() {
+            if !ok { next.push(pending[i]); }
         }
         pending = next;
         if !pending.is_empty() {
@@ -169,6 +224,57 @@ async fn wait_all_ports_ready(
         }
     }
     pending.is_empty()
+}
+
+/// 通过本地监听端口（隧道模式）测延迟：先预热建连，再复用长连接测一次往返耗时。
+/// 用于 Mihomo 下 wireguard / masque / 带 dialer-proxy 的节点，避免冷启动握手被误判为超时。
+async fn measure_via_local(
+    port: u16,
+    url: &str,
+    timeout_ms: u64,
+    token: &CancellationToken,
+) -> (i64, String) {
+    if token.is_cancelled() {
+        return (RESULT_TIMEOUT, String::new());
+    }
+    let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) else {
+        return (RESULT_TIMEOUT, "代理构造失败".into());
+    };
+    let wait = Duration::from_millis(timeout_ms.max(5000) + 1000);
+    let Ok(client) = Client::builder().proxy(px).timeout(wait).build() else {
+        return (RESULT_TIMEOUT, "测延迟客户端初始化失败".into());
+    };
+    let expect_204 = url.to_ascii_lowercase().contains("generate_204");
+    // 1. 预热建连（不计入延迟）
+    let warm = tokio::select! {
+        _ = token.cancelled() => return (RESULT_TIMEOUT, String::new()),
+        r = client.get(url).send() => r,
+    };
+    match warm {
+        Ok(r) => {
+            let code = r.status().as_u16();
+            let ok = if expect_204 { code == 204 } else { code < 400 };
+            if !ok {
+                return (RESULT_TIMEOUT, format!("预热 HTTP {code}"));
+            }
+        }
+        Err(e) => return (RESULT_TIMEOUT, format!("预热失败: {e}")),
+    }
+    // 2. 复用长连接测纯往返延迟
+    let t0 = Instant::now();
+    let resp = tokio::select! {
+        _ = token.cancelled() => return (RESULT_TIMEOUT, String::new()),
+        r = client.get(url).send() => r,
+    };
+    match resp {
+        Ok(r) => {
+            let ms = (t0.elapsed().as_millis().max(1)) as i64;
+            let code = r.status().as_u16();
+            let ok = if expect_204 { code == 204 } else { code < 400 };
+            if ok { (ms, String::new()) } else { (RESULT_TIMEOUT, format!("HTTP {code}")) }
+        }
+        Err(e) => (RESULT_TIMEOUT, format!("测延迟请求失败: {e}")),
+    }
 }
 
 pub struct ProbeEngine {
@@ -201,10 +307,51 @@ impl ProbeEngine {
         std::mem::take(&mut *g)
     }
 
+    /// 在后台线程解析粘贴/文件/订阅内容，避免阻塞 UI 线程
+    pub fn start_parse_import(&self, text: String, insecure: bool, ctx: egui::Context) {
+        let events = self.events.clone();
+        let ui_ctx = Some(ctx);
+        self.rt.spawn_blocking(move || {
+            let (nodes, providers, stats) = parse_content_to_nodes(&text, insecure);
+            Self::emit(&events, &ui_ctx, ProbeEvent::Imported { nodes, providers, stats });
+        });
+    }
+
     fn emit(events: &Arc<Mutex<Vec<ProbeEvent>>>, ctx: &Option<egui::Context>, ev: ProbeEvent) {
         events.lock().unwrap().push(ev);
         if let Some(c) = ctx {
             c.request_repaint();
+        }
+    }
+
+    // 整批节点因内核/端口启动失败时，统一回传环境失败，避免进度卡死
+    fn emit_env_failed(
+        events: &Arc<Mutex<Vec<ProbeEvent>>>,
+        ctx: &Option<egui::Context>,
+        idx: usize,
+        mode: &str,
+        msg: &str,
+    ) {
+        if mode == "speed" {
+            Self::emit(
+                events,
+                ctx,
+                ProbeEvent::Speed {
+                    idx,
+                    speed: RESULT_ENV_FAILED as f64,
+                    err: msg.to_string(),
+                },
+            );
+        } else {
+            Self::emit(
+                events,
+                ctx,
+                ProbeEvent::Ai {
+                    idx,
+                    ai: result_state_label(RESULT_ENV_FAILED).to_string(),
+                    err: msg.to_string(),
+                },
+            );
         }
     }
 
@@ -287,7 +434,8 @@ impl ProbeEngine {
                         .map_err(|e| (prov.name.clone(), e))?;
                     let (mut nodes, _, _) = parse_content_to_nodes(&text, default_insecure);
                     if !prov.exclude.is_empty() {
-                        if let Ok(re) = regex::Regex::new(prov.exclude.trim_start_matches("(?i)")) {
+                        // rust regex 原生支持 (?i)，不要去掉内联标志
+                        if let Ok(re) = regex::Regex::new(prov.exclude.trim()) {
                             nodes.retain(|n| !re.is_match(&n.name));
                         }
                     }
@@ -360,6 +508,10 @@ impl ProbeEngine {
                     }
                 }
             }
+            // 用户已点击“取消下载”时不再回传结果，避免覆盖状态栏并重新写入节点
+            if tok.is_cancelled() {
+                return;
+            }
             Self::emit(
                 &events,
                 &Some(ctx),
@@ -372,7 +524,6 @@ impl ProbeEngine {
             );
         });
     }
-
     async fn fetch_text_limited(
         url: &str,
         proxy_url: &str,
@@ -409,10 +560,14 @@ impl ProbeEngine {
         }
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            if token.is_cancelled() {
-                return Err("下载已取消".into());
-            }
+        loop {
+            let chunk = tokio::select! {
+                _ = token.cancelled() => return Err("下载已取消".into()),
+                c = stream.next() => match c {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
             let ch = chunk.map_err(|e| e.to_string())?;
             if buf.len() + ch.len() > MAX_SUB_BYTES {
                 return Err("订阅文件超过 20MB 上限".into());
@@ -452,6 +607,9 @@ impl ProbeEngine {
             return Ok(());
         }
         let ports = get_free_ports(3);
+        if ports.len() < 3 {
+            return Err((RESULT_ENV_FAILED, "无法分配本地测试端口".into()));
+        }
         let args: Vec<String> = match core_type {
             "mihomo" => {
                 let (valid, deps, dep_map, invalids) = resolve_chain_for_batch(indices, all_nodes);
@@ -594,18 +752,18 @@ impl ProbeEngine {
         }
     }
 
-    async fn filter_valid_nodes(
+    async fn validate_part(
         core_type: &str,
         exe: &str,
         dir: &Path,
-        indices: &[usize],
+        indices: Vec<usize>,
         all_nodes: &[NodeRecord],
         default_insecure: bool,
         token: &CancellationToken,
-        on_invalid: &mut (dyn FnMut(usize, i64, String) + Send),
-    ) -> Vec<usize> {
-        let mut stack = vec![indices.to_vec()];
+    ) -> (Vec<usize>, Vec<(usize, i64, String)>) {
+        let mut stack = vec![indices];
         let mut valid = Vec::new();
+        let mut invalid = Vec::new();
         while let Some(chunk) = stack.pop() {
             if token.is_cancelled() || chunk.is_empty() {
                 break;
@@ -624,8 +782,19 @@ impl ProbeEngine {
                 Ok(()) => valid.extend(chunk),
                 Err((code, msg)) => {
                     if code == RESULT_ENV_FAILED || chunk.len() == 1 {
-                        for idx in chunk {
-                            on_invalid(idx, code, msg.clone());
+                        for idx in &chunk {
+                            // P1 修复：单节点失败时对 stderr 文本进行错误模式匹配重分类
+                            // 目的：区分"内核不支持"和"真正的配置无效"，防止误删节点
+                            let (final_code, final_msg) = if code != RESULT_ENV_FAILED && chunk.len() == 1 {
+                                if let Some((recode, remsg)) = reclassify_error(&msg, core_type) {
+                                    (recode, remsg)
+                                } else {
+                                    (code, msg.clone())
+                                }
+                            } else {
+                                (code, msg.clone())
+                            };
+                            invalid.push((*idx, final_code, final_msg));
                         }
                     } else {
                         let mid = chunk.len() / 2;
@@ -634,6 +803,132 @@ impl ProbeEngine {
                     }
                 }
             }
+        }
+        (valid, invalid)
+    }
+
+    async fn filter_valid_nodes(
+        core_type: &str,
+        exe: &str,
+        dir: &Path,
+        indices: &[usize],
+        all_nodes: &[NodeRecord],
+        default_insecure: bool,
+        token: &CancellationToken,
+        on_invalid: &mut (dyn FnMut(usize, i64, String) + Send),
+    ) -> Vec<usize> {
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        // 先按内核能力剔除明确不支持的节点，避免大量不支持的节点触发无谓的内核二分启动
+        let mut buildable: Vec<usize> = Vec::with_capacity(indices.len());
+        let mut pre_invalid: Vec<(usize, i64, String)> = Vec::new();
+        match core_type {
+            "xray" => {
+                for &i in indices {
+                    // P2 修复：带 dialer-proxy 的节点无法用 Xray 单独测试，显式拒绝并提示
+                    let dp = all_nodes[i].proxy_dict.get("dialer-proxy")
+                        .and_then(Value::as_str).unwrap_or("").trim();
+                    if !dp.is_empty() {
+                        pre_invalid.push((i, RESULT_UNSUPPORTED,
+                            "Xray 模式暂未适配 dialer-proxy 链式代理，请用 Mihomo 内核测试".into()));
+                        continue;
+                    }
+                    if proxy_dict_to_xray_outbound(
+                        &all_nodes[i].proxy_dict,
+                        "probe",
+                        default_insecure,
+                    )
+                    .is_some()
+                    {
+                        buildable.push(i);
+                    } else {
+                        pre_invalid.push((
+                            i,
+                            RESULT_UNSUPPORTED,
+                            match all_nodes[i].proto_type.to_ascii_lowercase().as_str() {
+                                "hysteria" => "Xray 不支持 Hysteria v1 协议，请用 Mihomo 或 sing-box 内核测试".into(),
+                                "tuic"     => "Xray 不支持 TUIC 协议，请用 Mihomo 或 sing-box 内核测试".into(),
+                                "anytls"   => "Xray 不支持 AnyTLS 协议，请用 Mihomo 或 sing-box 内核测试".into(),
+                                "naive"    => "Xray 不支持 Naive 协议，请用 sing-box(1.13+) 内核测试".into(),
+                                "ssr"      => "Xray 不支持 SSR 协议，请用 Mihomo 内核测试".into(),
+                                other      => format!("Xray 不支持 {} 协议", other.to_ascii_uppercase()),
+                            },
+                        ));
+                    }
+                }
+            }
+            "singbox" => {
+                for &i in indices {
+                    // P2 修复：带 dialer-proxy 的节点无法用 sing-box 单独测试，显式拒绝并提示
+                    let dp = all_nodes[i].proxy_dict.get("dialer-proxy")
+                        .and_then(Value::as_str).unwrap_or("").trim();
+                    if !dp.is_empty() {
+                        pre_invalid.push((i, RESULT_UNSUPPORTED,
+                            "sing-box 模式暂未适配 dialer-proxy 链式代理，请用 Mihomo 内核测试".into()));
+                        continue;
+                    }
+                    if proxy_dict_to_singbox_outbound(
+                        &all_nodes[i].proxy_dict,
+                        "probe",
+                        default_insecure,
+                    )
+                    .is_some()
+                    {
+                        buildable.push(i);
+                    } else {
+                        pre_invalid.push((
+                            i,
+                            RESULT_UNSUPPORTED,
+                            format!("sing-box 不支持 {}", all_nodes[i].proto_type),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                let (chain_valid, _deps, _dep_map, chain_invalid) =
+                    resolve_chain_for_batch(indices, all_nodes);
+                buildable = chain_valid;
+                pre_invalid.extend(chain_invalid);
+            }
+        }
+        for (idx, code, msg) in pre_invalid {
+            on_invalid(idx, code, msg);
+        }
+        if token.is_cancelled() || buildable.is_empty() {
+            return Vec::new();
+        }
+        // 每 80 个一组、最多 4 组并行二分校验：
+        // 避免大量无效/不支持节点时，整批串行二分导致内核进程反复启动、耗时极长。
+        let sub_size = if core_type == "xray" { 50 } else { 80 };
+        let sem = Arc::new(Semaphore::new(4));
+        let mut jobs = FuturesUnordered::new();
+        for (i, part) in buildable.chunks(sub_size).enumerate() {
+            let part = part.to_vec();
+            let s = sem.clone();
+            let tk = token.clone();
+            let sub_dir = dir.join(format!("vchk_{i}"));
+            jobs.push(async move {
+                let _permit = s.acquire().await;
+                let _ = tokio::fs::create_dir_all(&sub_dir).await;
+                Self::validate_part(
+                    core_type,
+                    exe,
+                    &sub_dir,
+                    part,
+                    all_nodes,
+                    default_insecure,
+                    &tk,
+                )
+                .await
+            });
+        }
+        let mut valid = Vec::new();
+        while let Some((part_valid, part_invalid)) = jobs.next().await {
+            for (idx, code, msg) in part_invalid {
+                on_invalid(idx, code, msg);
+            }
+            valid.extend(part_valid);
         }
         valid
     }
@@ -653,6 +948,12 @@ impl ProbeEngine {
     ) {
         if core_type == "xray" {
             let ports = get_free_ports(valid_batch.len());
+            if ports.len() < valid_batch.len() {
+                for &i in valid_batch {
+                    on_result(i, RESULT_ENV_FAILED, "无法分配本地测试端口".into());
+                }
+                return;
+            }
             let port_map: HashMap<usize, u16> = valid_batch.iter().copied().zip(ports).collect();
             let Ok(mut child) = Self::start_bound_core(
                 "xray",
@@ -672,7 +973,7 @@ impl ProbeEngine {
                 return;
             };
             let sem = Arc::new(Semaphore::new(concurrency.max(1)));
-            let mut tasks = Vec::new();
+            let mut tasks = FuturesUnordered::new();
             for &idx in valid_batch {
                 let s = sem.clone();
                 let tk = token.clone();
@@ -704,8 +1005,9 @@ impl ProbeEngine {
                     }
                 }));
             }
-            for t in tasks {
-                if let Ok((i, d, e)) = t.await {
+            // 按完成顺序回收结果，避免慢节点阻塞其它已完成节点的展示
+            while let Some(res) = tasks.next().await {
+                if let Ok((i, d, e)) = res {
                     if !token.is_cancelled() {
                         on_result(i, d, e);
                     }
@@ -715,7 +1017,90 @@ impl ProbeEngine {
             return;
         }
 
+        // Mihomo：wireguard / masque / 链式代理节点改走本地监听 + 预热（与 Python 原版一致），
+        // 其余节点继续走 Clash API + unified-delay，避免首包握手被误判为超时。
+        let mut effective: Vec<usize> = valid_batch.to_vec();
+        if core_type == "mihomo" {
+            let is_tunnel = |i: usize| {
+                let n = &all_nodes[i];
+                matches!(n.proto_type.to_ascii_lowercase().as_str(), "masque" | "wireguard")
+                    || n.proxy_dict
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+            };
+            let (tunnel, normal): (Vec<usize>, Vec<usize>) =
+                valid_batch.iter().copied().partition(|&i| is_tunnel(i));
+            for chunk in tunnel.chunks(80) {
+                if token.is_cancelled() {
+                    break;
+                }
+                let ports = get_free_ports(chunk.len());
+                if ports.len() < chunk.len() {
+                    for &i in chunk {
+                        on_result(i, RESULT_ENV_FAILED, "无法分配本地测试端口".into());
+                    }
+                    continue;
+                }
+                let port_map: HashMap<usize, u16> =
+                    chunk.iter().copied().zip(ports).collect();
+                match Self::start_bound_core(
+                    "mihomo", exe, dir, chunk, all_nodes, &port_map, default_insecure, token,
+                )
+                .await
+                {
+                    Ok(mut child) => {
+                        let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+                        let mut tasks = FuturesUnordered::new();
+                        for &idx in chunk {
+                            let s = sem.clone();
+                            let tk = token.clone();
+                            let port = port_map[&idx];
+                            let url = delay_url.to_string();
+                            let ms = timeout_ms;
+                            tasks.push(tokio::spawn(async move {
+                                let _p = s.acquire().await.ok();
+                                let (d, e) = measure_via_local(port, &url, ms, &tk).await;
+                                (idx, d, e)
+                            }));
+                        }
+                        while let Some(res) = tasks.next().await {
+                            if let Ok((i, d, e)) = res {
+                                if !token.is_cancelled() {
+                                    on_result(i, d, e);
+                                }
+                            }
+                        }
+                        kill_child(&mut child).await;
+                    }
+                    Err(_) => {
+                        if !token.is_cancelled() {
+                            for &i in chunk {
+                                on_result(
+                                    i,
+                                    RESULT_ENV_FAILED,
+                                    "Mihomo 隧道节点监听端口启动超时".into(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            effective = normal;
+            if effective.is_empty() || token.is_cancelled() {
+                return;
+            }
+        }
+        let valid_batch: &[usize] = &effective;
+
         let ports = get_free_ports(2);
+        if ports.len() < 2 {
+            for &i in valid_batch {
+                on_result(i, RESULT_ENV_FAILED, "无法分配本地测试端口".into());
+            }
+            return;
+        }
         let api_port = ports[1];
         let args: Vec<String> = if core_type == "mihomo" {
             let (_v, deps, dep_map, _) = resolve_chain_for_batch(valid_batch, all_nodes);
@@ -793,7 +1178,7 @@ impl ProbeEngine {
             return;
         }
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
-        let mut tasks = Vec::with_capacity(valid_batch.len());
+        let mut tasks = FuturesUnordered::new();
         let expect_204 = delay_url.to_ascii_lowercase().contains("generate_204");
         for &idx in valid_batch {
             let c = client.clone();
@@ -841,8 +1226,9 @@ impl ProbeEngine {
                 }
             }));
         }
-        for t in tasks {
-            if let Ok((i, d, e)) = t.await {
+        // 按完成顺序回收结果，已完成的节点立即刷新到界面，不被慢节点阻塞
+        while let Some(res) = tasks.next().await {
+            if let Ok((i, d, e)) = res {
                 if !token.is_cancelled() {
                     on_result(i, d, e);
                 }
@@ -965,9 +1351,12 @@ impl ProbeEngine {
             return (-1.0, "代理构造失败".into());
         };
         let connect_t = Duration::from_secs_f64((timeout_ms as f64 / 1000.0).clamp(5.0, 12.0));
+        // 除连接本地代理外，还要覆盖远程握手/响应头阶段，避免假死节点把协程永远挂住
+        let req_timeout = connect_t + Duration::from_secs(6);
         let client = Client::builder()
             .proxy(proxy)
             .connect_timeout(connect_t)
+            .timeout(req_timeout)
             .user_agent("Mozilla/5.0 Chrome/130.0")
             .build()
             .unwrap_or_default();
@@ -1037,29 +1426,35 @@ impl ProbeEngine {
         let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) else {
             return "GPT✗(代理异常) Gemini✗(代理异常) (?)".into();
         };
+        let stage_budget = Duration::from_secs_f64(((timeout_ms as f64 / 1000.0) * 2.5).clamp(10.0, 15.0));
         let client = Client::builder()
             .proxy(proxy)
             .user_agent("Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36")
+            .timeout(stage_budget)
             .build()
             .unwrap_or_default();
-        let stage_budget = Duration::from_secs_f64(((timeout_ms as f64 / 1000.0) * 2.5).clamp(10.0, 15.0));
 
         let mut cf_loc = "?".to_string();
-        if let Ok(Ok(resp)) = tokio::time::timeout(
+        let trace_req = tokio::time::timeout(
             Duration::from_secs(3),
             client.get("https://chatgpt.com/cdn-cgi/trace").send(),
-        )
-        .await
-        {
-            if let Ok(body) = resp.text().await {
-                for line in body.lines() {
-                    if let Some(loc) = line.strip_prefix("loc=") {
-                        let up = loc.trim().to_ascii_uppercase();
-                        if up.len() == 2 && up.chars().all(|c| c.is_ascii_alphabetic()) {
-                            cf_loc = up;
-                        }
-                        break;
+        );
+        let trace = tokio::select! {
+            _ = token.cancelled() => return "已取消".into(),
+            r = trace_req => r,
+        };
+        if let Ok(Ok(resp)) = trace {
+            let body = tokio::select! {
+                _ = token.cancelled() => return "已取消".into(),
+                b = tokio::time::timeout(Duration::from_secs(3), resp.text()) => b.ok().and_then(|x| x.ok()).unwrap_or_default(),
+            };
+            for line in body.lines() {
+                if let Some(loc) = line.strip_prefix("loc=") {
+                    let up = loc.trim().to_ascii_uppercase();
+                    if up.len() == 2 && up.chars().all(|c| c.is_ascii_alphabetic()) {
+                        cf_loc = up;
                     }
+                    break;
                 }
             }
         }
@@ -1067,11 +1462,19 @@ impl ProbeEngine {
             return "已取消".into();
         }
 
-        let gpt_label = match tokio::time::timeout(stage_budget, client.get("https://chatgpt.com/").send()).await {
+        let gpt_req = tokio::time::timeout(stage_budget, client.get("https://chatgpt.com/").send());
+        let gpt_res = tokio::select! {
+            _ = token.cancelled() => return "已取消".into(),
+            r = gpt_req => r,
+        };
+        let gpt_label = match gpt_res {
             Ok(Ok(r)) => {
                 let st = r.status().as_u16();
                 let fu = r.url().to_string().to_ascii_lowercase();
-                let body = r.text().await.unwrap_or_default();
+                let body = tokio::select! {
+                    _ = token.cancelled() => return "已取消".into(),
+                    b = tokio::time::timeout(Duration::from_secs(5), r.text()) => b.ok().and_then(|x| x.ok()).unwrap_or_default(),
+                };
                 let low = body.to_ascii_lowercase();
                 if low.contains("unsupported_country") || low.contains("not available in your country") {
                     "GPT✗(地区限制)".into()
@@ -1093,7 +1496,7 @@ impl ProbeEngine {
             Err(_) => "GPT✗(检测超时)".into(),
         };
 
-        let gem_label = match tokio::time::timeout(
+        let gem_req = tokio::time::timeout(
             stage_budget,
             client
                 .get("https://gemini.google.com")
@@ -1102,13 +1505,19 @@ impl ProbeEngine {
                     "CONSENT=YES+1; SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
                 )
                 .send(),
-        )
-        .await
-        {
+        );
+        let gem_res = tokio::select! {
+            _ = token.cancelled() => return "已取消".into(),
+            r = gem_req => r,
+        };
+        let gem_label = match gem_res {
             Ok(Ok(r)) => {
                 let st = r.status().as_u16();
                 let fu = r.url().to_string().to_ascii_lowercase();
-                let body = r.text().await.unwrap_or_default();
+                let body = tokio::select! {
+                    _ = token.cancelled() => return "已取消".into(),
+                    b = tokio::time::timeout(Duration::from_secs(5), r.text()) => b.ok().and_then(|x| x.ok()).unwrap_or_default(),
+                };
                 if fu.contains("gemini.google.com/faq") {
                     "Gemini✗(地区/服务限制页)".into()
                 } else if fu.contains("accounts.google.com") {
@@ -1190,7 +1599,10 @@ impl ProbeEngine {
                 },
             )
             .await;
-            if valid.is_empty() || token.is_cancelled() {
+            if token.is_cancelled() {
+                break;
+            }
+            if valid.is_empty() {
                 continue;
             }
             let ev_ref = &events;
@@ -1255,7 +1667,8 @@ impl ProbeEngine {
         };
         let total = cfg.indices.len();
         let workers = if cfg.mode == "speed" { cfg.dl_threads.max(1) } else { 10 };
-        let batch_size = (workers * 2).clamp(80, 100);
+        // 加大单批节点数，减少内核反复启动造成的停顿（批越大，切换次数越少）
+        let batch_size = (workers * 4).clamp(120, 200);
         let done = Arc::new(Mutex::new(0usize));
         let ok = Arc::new(Mutex::new(0usize));
 
@@ -1307,10 +1720,23 @@ impl ProbeEngine {
                 },
             )
             .await;
-            if valid.is_empty() || token.is_cancelled() {
+            if token.is_cancelled() {
+                break;
+            }
+            if valid.is_empty() {
                 continue;
             }
             let ports = get_free_ports(valid.len());
+            if ports.len() < valid.len() {
+                for &idx in &valid {
+                    Self::emit_env_failed(&events, &ui_ctx, idx, &cfg.mode, "无法分配本地测试端口");
+                    let mut d = done.lock().unwrap();
+                    *d += 1;
+                    let o = *ok.lock().unwrap();
+                    Self::emit(&events, &ui_ctx, ProbeEvent::Step { done: *d, total, ok: o });
+                }
+                continue;
+            }
             let port_map: HashMap<usize, u16> = valid.iter().copied().zip(ports).collect();
             let Ok(mut child) = Self::start_bound_core(
                 &cfg.dl_core,
@@ -1324,6 +1750,13 @@ impl ProbeEngine {
             )
             .await
             else {
+                for &idx in &valid {
+                    Self::emit_env_failed(&events, &ui_ctx, idx, &cfg.mode, "测试内核启动失败");
+                    let mut d = done.lock().unwrap();
+                    *d += 1;
+                    let o = *ok.lock().unwrap();
+                    Self::emit(&events, &ui_ctx, ProbeEvent::Step { done: *d, total, ok: o });
+                }
                 continue;
             };
             let sem = Arc::new(Semaphore::new(workers));
@@ -1376,8 +1809,19 @@ impl ProbeEngine {
                     }
                 }));
             }
-            for h in handles {
-                let _ = h.await;
+            // 取消时立即中止剩余任务，避免“停止测试”后长时间无响应
+            let mut handles = handles.into_iter();
+            while let Some(mut h) = handles.next() {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        h.abort();
+                        for rest in handles {
+                            rest.abort();
+                        }
+                        break;
+                    }
+                    _ = &mut h => {}
+                }
             }
             kill_child(&mut child).await;
         }
@@ -1479,7 +1923,10 @@ impl ProbeEngine {
                         },
                     )
                     .await;
-                    if valid.is_empty() || tk_p.is_cancelled() {
+                    if tk_p.is_cancelled() {
+                        break;
+                    }
+                    if valid.is_empty() {
                         continue;
                     }
                     Self::run_delay_batch(
@@ -1563,10 +2010,29 @@ impl ProbeEngine {
                         },
                     )
                     .await;
-                    if valid.is_empty() || tk_c.is_cancelled() {
+                    if tk_c.is_cancelled() {
+                        break;
+                    }
+                    if valid.is_empty() {
                         continue;
                     }
                     let ports = get_free_ports(valid.len());
+                    if ports.len() < valid.len() {
+                        for &idx in &valid {
+                            Self::emit(
+                                &ev_c,
+                                &ctx_c,
+                                ProbeEvent::Speed {
+                                    idx,
+                                    speed: RESULT_ENV_FAILED as f64,
+                                    err: "无法分配本地测试端口".into(),
+                                },
+                            );
+                            st_c.lock().unwrap().s_done += 1;
+                        }
+                        emit_auto(&st_c, &ev_c, &ctx_c);
+                        continue;
+                    }
                     let port_map: HashMap<usize, u16> = valid.iter().copied().zip(ports).collect();
                     let Ok(mut child) = Self::start_bound_core(
                         &c_c.dl_core,
@@ -1580,6 +2046,19 @@ impl ProbeEngine {
                     )
                     .await
                     else {
+                        for &idx in &valid {
+                            Self::emit(
+                                &ev_c,
+                                &ctx_c,
+                                ProbeEvent::Speed {
+                                    idx,
+                                    speed: RESULT_ENV_FAILED as f64,
+                                    err: "测试内核启动失败".into(),
+                                },
+                            );
+                            st_c.lock().unwrap().s_done += 1;
+                        }
+                        emit_auto(&st_c, &ev_c, &ctx_c);
                         continue;
                     };
 
