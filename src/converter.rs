@@ -305,6 +305,71 @@ fn format_hp(server: &str, port: u16) -> String {
     if server.contains(':') && !server.starts_with('[') { format!("[{server}]:{port}") } else { format!("{server}:{port}") }
 }
 
+fn opt_str<'a>(p: &'a IndexMap<String, Value>, key: &str) -> Option<&'a str> {
+    p.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn alpn_join(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::Array(arr)) => {
+            let s = arr.iter().filter_map(Value::as_str).map(str::trim)
+                .filter(|x| !x.is_empty()).collect::<Vec<_>>().join(",");
+            if s.is_empty() { None } else { Some(s) }
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// 从传输层 opts 提取 (path, host)，兼容 Mihomo 的 ws/grpc/xhttp/httpupgrade/h2 写法
+fn transport_link_parts(p: &IndexMap<String, Value>) -> (Option<String>, Option<String>) {
+    let net = p.get("network").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let opts_key = match net.as_str() {
+        "ws" => "ws-opts",
+        "grpc" => "grpc-opts",
+        "xhttp" => "xhttp-opts",
+        "httpupgrade" => "httpupgrade-opts",
+        "h2" | "http" => if p.get("h2-opts").is_some() { "h2-opts" } else { "http-opts" },
+        _ => return (None, None),
+    };
+    let Some(o) = p.get(opts_key).and_then(Value::as_object) else { return (None, None) };
+    let path = if net == "grpc" {
+        o.get("grpc-service-name").and_then(Value::as_str)
+    } else {
+        o.get("path").and_then(Value::as_str)
+    }.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+    let mut host = o.get("host").and_then(Value::as_str)
+        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if host.is_none() {
+        if let Some(hs) = o.get("headers").and_then(Value::as_object) {
+            for k in ["Host", "host"] {
+                if let Some(h) = hs.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    host = Some(h.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    if host.is_none() {
+        if let Some(h) = o.get("host").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str) {
+            let h = h.trim();
+            if !h.is_empty() { host = Some(h.to_string()); }
+        }
+    }
+    (path, host)
+}
+
+fn ws_early_data(p: &IndexMap<String, Value>) -> (Option<String>, Option<String>) {
+    let Some(o) = p.get("ws-opts").and_then(Value::as_object) else { return (None, None) };
+    let ed = o.get("max-early-data").and_then(|v| {
+        v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string))
+    }).filter(|s| !s.is_empty());
+    let eh = o.get("early-data-header-name").and_then(Value::as_str)
+        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    (ed, eh)
+}
+
 pub fn mihomo_proxy_to_share_link(p: &IndexMap<String, Value>, name: &str) -> Option<String> {
     let t = p.get("type").and_then(Value::as_str)?.to_ascii_lowercase();
     let server = p.get("server").and_then(Value::as_str)?.trim();
@@ -318,43 +383,112 @@ pub fn mihomo_proxy_to_share_link(p: &IndexMap<String, Value>, name: &str) -> Op
 
     match t.as_str() {
         "vmess" => {
-            let cfg = json!({
+            let net = opt_str(p, "network").unwrap_or("tcp");
+            let (path, host) = transport_link_parts(p);
+            let mut cfg = json!({
                 "v": "2", "ps": remarks, "add": server, "port": port_u,
                 "id": p.get("uuid").and_then(Value::as_str).unwrap_or(""),
                 "aid": extract_int(p.get("alterId"), 0),
                 "scy": p.get("cipher").and_then(Value::as_str).unwrap_or("auto"),
-                "net": p.get("network").and_then(Value::as_str).unwrap_or("tcp"),
+                "net": net,
                 "type": "none",
                 "tls": if p.get("tls").and_then(Value::as_bool).unwrap_or(false) { "tls" } else { "" },
                 "sni": p.get("servername").or_else(|| p.get("sni")).and_then(Value::as_str).unwrap_or(""),
+                "alpn": alpn_join(p.get("alpn")).unwrap_or_default(),
+                "fp": opt_str(p, "client-fingerprint").unwrap_or(""),
+                "path": path.unwrap_or_default(),
+                "host": host.unwrap_or_default(),
             });
+            // WS Early Data 用非标准扩展字段 ed/eh 保留，便于再次导入
+            let (ed, eh) = ws_early_data(p);
+            if let Some(o) = cfg.as_object_mut() {
+                if let Some(ed) = ed { o.insert("ed".into(), Value::String(ed)); }
+                if let Some(eh) = eh { o.insert("eh".into(), Value::String(eh)); }
+            }
             Some(format!("vmess://{}", base64_encode(&cfg.to_string())))
         }
         "vless" => {
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
-            ser.append_pair("type", p.get("network").and_then(Value::as_str).unwrap_or("tcp"));
+            ser.append_pair("type", opt_str(p, "network").unwrap_or("tcp"));
             let is_reality = p.get("reality-opts").and_then(Value::as_object).is_some();
-            let is_tls = p.get("tls").and_then(Value::as_bool).unwrap_or(false);
+            let is_tls = p.get("tls").and_then(Value::as_bool).unwrap_or(false) || is_reality;
             ser.append_pair("security", if is_reality { "reality" } else if is_tls { "tls" } else { "none" });
-            if let Some(sni) = p.get("servername").or_else(|| p.get("sni")).and_then(Value::as_str) { ser.append_pair("sni", sni); }
-            if let Some(fp) = p.get("client-fingerprint").and_then(Value::as_str) { ser.append_pair("fp", fp); }
+            if let Some(flow) = opt_str(p, "flow") { ser.append_pair("flow", flow); }
+            if let Some(sni) = opt_str(p, "servername").or_else(|| opt_str(p, "sni")) { ser.append_pair("sni", sni); }
+            if let Some(fp) = opt_str(p, "client-fingerprint") { ser.append_pair("fp", fp); }
+            if let Some(alpn) = alpn_join(p.get("alpn")) { ser.append_pair("alpn", &alpn); }
+            if let Some(enc) = opt_str(p, "encryption").filter(|s| !s.eq_ignore_ascii_case("none")) {
+                ser.append_pair("encryption", enc);
+            }
+            if p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) {
+                ser.append_pair("allowInsecure", "1");
+            }
             if let Some(r) = p.get("reality-opts").and_then(Value::as_object) {
                 if let Some(pbk) = r.get("public-key").and_then(Value::as_str) { ser.append_pair("pbk", pbk); }
                 if let Some(sid) = r.get("short-id").and_then(Value::as_str).filter(|s| !s.is_empty()) { ser.append_pair("sid", sid); }
             }
+            if let Some(spx) = opt_str(p, "x-spx") { ser.append_pair("spx", spx); }
+            let (path, host) = transport_link_parts(p);
+            if let Some(path) = path {
+                // VLESS 的 gRPC 服务名在 URI 中标准字段是 servicename，不是 path
+                if opt_str(p, "network").map(|n| n.eq_ignore_ascii_case("grpc")).unwrap_or(false) {
+                    ser.append_pair("servicename", &path);
+                } else {
+                    ser.append_pair("path", &path);
+                }
+            }
+            if let Some(host) = host { ser.append_pair("host", &host); }
+            if let Some(mode) = p.get("xhttp-opts").and_then(Value::as_object).and_then(|o| o.get("mode")).and_then(Value::as_str) {
+                ser.append_pair("mode", mode);
+            }
+            if let Some(extra) = p.get("xhttp-opts").and_then(Value::as_object).and_then(|o| o.get("extra")) {
+                ser.append_pair("extra", &extra.to_string());
+            }
+            let (ed, eh) = ws_early_data(p);
+            if let Some(ed) = ed { ser.append_pair("ed", &ed); }
+            if let Some(eh) = eh { ser.append_pair("eh", &eh); }
             let uuid = p.get("uuid").and_then(Value::as_str).unwrap_or("");
             Some(format!("vless://{uuid}@{hp}?{}#{rem_enc}", ser.finish()))
         }
         "trojan" => {
             let pw = pct_encode(p.get("password").and_then(Value::as_str).unwrap_or(""));
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
-            if let Some(sni) = p.get("sni").or_else(|| p.get("servername")).and_then(Value::as_str) { ser.append_pair("sni", sni); }
+            let net = opt_str(p, "network").unwrap_or("tcp");
+            if net != "tcp" && net != "raw" { ser.append_pair("type", net); }
+            if let Some(sni) = opt_str(p, "sni").or_else(|| opt_str(p, "servername")) { ser.append_pair("sni", sni); }
+            if let Some(alpn) = alpn_join(p.get("alpn")) { ser.append_pair("alpn", &alpn); }
+            if let Some(fp) = opt_str(p, "client-fingerprint") { ser.append_pair("fp", fp); }
+            if p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) {
+                ser.append_pair("allowInsecure", "1");
+            }
+            let (path, host) = transport_link_parts(p);
+            if let Some(path) = path {
+                if net.eq_ignore_ascii_case("grpc") { ser.append_pair("servicename", &path); }
+                else { ser.append_pair("path", &path); }
+            }
+            if let Some(host) = host { ser.append_pair("host", &host); }
             let q = ser.finish();
             Some(if q.is_empty() { format!("trojan://{pw}@{hp}#{rem_enc}") } else { format!("trojan://{pw}@{hp}?{q}#{rem_enc}") })
         }
         "ss" => {
             let cred = format!("{}:{}", p.get("cipher").and_then(Value::as_str).unwrap_or(""), p.get("password").and_then(Value::as_str).unwrap_or(""));
-            Some(format!("ss://{}@{hp}#{rem_enc}", base64_encode_urlsafe_nopad(&cred)))
+            // SIP002 插件写法：?plugin=obfs-local;obfs=http;obfs-host=xxx
+            let mut query = String::new();
+            if let Some(plugin) = opt_str(p, "plugin") {
+                let mut plg = plugin.to_string();
+                if let Some(opts) = p.get("plugin-opts").and_then(Value::as_object) {
+                    for (k, v) in opts {
+                        match v {
+                            Value::Bool(true) => { plg.push(';'); plg.push_str(k); }
+                            Value::String(s) if !s.is_empty() => { plg.push(';'); plg.push_str(k); plg.push('='); plg.push_str(s); }
+                            Value::Number(n) => { plg.push(';'); plg.push_str(k); plg.push('='); plg.push_str(&n.to_string()); }
+                            _ => {}
+                        }
+                    }
+                }
+                query = format!("/?plugin={}", pct_encode(&plg));
+            }
+            Some(format!("ss://{}@{hp}{query}#{rem_enc}", base64_encode_urlsafe_nopad(&cred)))
         }
         "ssr" => {
             // SSR 格式：ssr://base64(server:port:protocol:cipher:obfs:base64pwd/?obfsparam=...&protoparam=...&remarks=...)
@@ -558,9 +692,28 @@ pub fn proxy_dict_to_singbox_outbound(p: &IndexMap<String, Value>, tag: &str, de
         tls.insert("enabled".into(), Value::Bool(true));
         tls.insert("server_name".into(), Value::String(p.get("servername").or_else(|| p.get("sni")).and_then(Value::as_str).unwrap_or(&server).into()));
         tls.insert("insecure".into(), Value::Bool(p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) || default_insecure));
-        if let Some(r) = p.get("reality-opts").and_then(Value::as_object) {
-            let fp = p.get("client-fingerprint").and_then(Value::as_str).unwrap_or("chrome");
+        if p.get("disable-sni").and_then(Value::as_bool).unwrap_or(false) {
+            tls.insert("disable_sni".into(), Value::Bool(true));
+        }
+        if let Some(alpn) = p.get("alpn") {
+            let arr: Vec<Value> = match alpn {
+                Value::Array(a) => a.clone(),
+                Value::String(s) if !s.trim().is_empty() => vec![Value::String(s.clone())],
+                _ => Vec::new(),
+            };
+            if !arr.is_empty() {
+                tls.insert("alpn".into(), Value::Array(arr));
+            }
+        }
+        // 与 Python 版一致：非 Reality 节点也要保留 uTLS 指纹
+        let fp = p.get("client-fingerprint").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        if VALID_UTLS_FPS.contains(&fp.as_str()) {
             tls.insert("utls".into(), json!({"enabled": true, "fingerprint": fp}));
+        }
+        if let Some(r) = p.get("reality-opts").and_then(Value::as_object) {
+            if !tls.contains_key("utls") {
+                tls.insert("utls".into(), json!({"enabled": true, "fingerprint": "chrome"}));
+            }
             tls.insert("reality".into(), json!({"enabled": true, "public_key": r.get("public-key").and_then(Value::as_str).unwrap_or(""), "short_id": r.get("short-id").and_then(Value::as_str).unwrap_or("")}));
         }
         Value::Object(tls)
@@ -673,7 +826,9 @@ pub fn proxy_dict_to_singbox_outbound(p: &IndexMap<String, Value>, tag: &str, de
             ob.insert("tls".into(), build_tls());
             if let Some(tr) = build_transport() { ob.insert("transport".into(), tr); }
         }
-        "ss" => { ob.insert("type".into(), Value::String("shadowsocks".into())); ob.insert("method".into(), p.get("cipher")?.clone()); ob.insert("password".into(), p.get("password")?.clone()); }
+        // sing-box 不支持 shadowsocks 的 obfs / v2ray-plugin：带插件时直接判为不支持，
+        // 避免剥离插件后裸连导致全网超时（与 Xray 分支保持一致）。
+        "ss" if !p.contains_key("plugin") => { ob.insert("type".into(), Value::String("shadowsocks".into())); ob.insert("method".into(), p.get("cipher")?.clone()); ob.insert("password".into(), p.get("password")?.clone()); }
         "hysteria2" => { ob.insert("type".into(), Value::String("hysteria2".into())); ob.insert("password".into(), p.get("password")?.clone()); ob.insert("tls".into(), build_tls()); }
         "tuic" => { ob.insert("type".into(), Value::String("tuic".into())); ob.insert("uuid".into(), p.get("uuid")?.clone()); ob.insert("password".into(), json!(p.get("password").and_then(Value::as_str).unwrap_or(""))); ob.insert("tls".into(), build_tls()); }
         "anytls" => { ob.insert("type".into(), Value::String("anytls".into())); ob.insert("password".into(), p.get("password")?.clone()); ob.insert("tls".into(), build_tls()); }
@@ -682,6 +837,19 @@ pub fn proxy_dict_to_singbox_outbound(p: &IndexMap<String, Value>, tag: &str, de
             ob.insert("version".into(), Value::String("5".into()));
             if let Some(u) = p.get("username").filter(|v| !v.is_null()) { ob.insert("username".into(), u.clone()); }
             if let Some(pw) = p.get("password").filter(|v| !v.is_null()) { ob.insert("password".into(), pw.clone()); }
+        }
+        // HTTP/HTTPS 代理（分享链接里的 https://IP:443）
+        "http" => {
+            ob.insert("type".into(), Value::String("http".into()));
+            if p.get("tls").and_then(Value::as_bool).unwrap_or(false) {
+                ob.insert("tls".into(), build_tls());
+            }
+            if let Some(u) = p.get("username").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                ob.insert("username".into(), Value::String(u.into()));
+            }
+            if let Some(pw) = p.get("password").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                ob.insert("password".into(), Value::String(pw.into()));
+            }
         }
         // WireGuard：sing-box 旧式 outbound 格式（server/server_port 已在 ob 中）
         "wireguard" => {
@@ -869,6 +1037,29 @@ pub fn proxy_dict_to_xray_outbound(p: &IndexMap<String, Value>, tag: &str, defau
                 });
             }
             Some(json!({"tag": tag, "protocol": "hysteria", "settings": {"version": 2, "address": server, "port": port}, "streamSettings": stream_cfg}))
+        },
+        // HTTP/HTTPS 代理（分享链接里的 https://IP:443）
+        "http" => {
+            let mut srv = Map::new();
+            srv.insert("address".into(), Value::String(server.clone()));
+            srv.insert("port".into(), Value::from(port));
+            let u = p.get("username").and_then(Value::as_str).unwrap_or("");
+            let pw = p.get("password").and_then(Value::as_str).unwrap_or("");
+            if !u.is_empty() || !pw.is_empty() {
+                srv.insert("users".into(), json!([{"user": u, "pass": pw}]));
+            }
+            Some(json!({"tag": tag, "protocol": "http", "settings": {"servers": [srv]}, "streamSettings": stream}))
+        },
+        "socks5" | "socks" => {
+            let mut srv = Map::new();
+            srv.insert("address".into(), Value::String(server.clone()));
+            srv.insert("port".into(), Value::from(port));
+            let u = p.get("username").and_then(Value::as_str).unwrap_or("");
+            let pw = p.get("password").and_then(Value::as_str).unwrap_or("");
+            if !u.is_empty() || !pw.is_empty() {
+                srv.insert("users".into(), json!([{"user": u, "pass": pw}]));
+            }
+            Some(json!({"tag": tag, "protocol": "socks", "settings": {"servers": [srv]}}))
         },
         _ => None,
     }

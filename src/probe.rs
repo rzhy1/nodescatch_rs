@@ -145,12 +145,40 @@ fn spawn_hidden_cmd(exe: &str, args: &[&str]) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
+/// 后台持续读走子进程 stderr，只保留末尾一段。
+/// 否则内核输出较多日志时会把管道缓冲写满，导致子进程阻塞、启动超时或端口迟迟不监听。
+fn drain_stderr(mut pipe: tokio::process::ChildStderr) -> Arc<Mutex<String>> {
+    let tail = Arc::new(Mutex::new(String::new()));
+    let out = tail.clone();
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut s = out.lock().unwrap();
+                    s.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    // 只保留最后 16KB，防止无限增长
+                    if s.len() > 16384 {
+                        let mut cut = s.len() - 16384;
+                        while cut < s.len() && !s.is_char_boundary(cut) { cut += 1; }
+                        s.drain(..cut);
+                    }
+                }
+            }
+        }
+    });
+    tail
+}
+
 async fn kill_child(child: &mut Child) {
     #[cfg(unix)]
     {
         if let Some(pid) = child.id() {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGTERM);
+            if let Ok(pid) = i32::try_from(pid) {
+                unsafe {
+                    libc::kill(-pid, libc::SIGTERM);
+                }
             }
         }
         let _ = tokio::time::timeout(Duration::from_millis(400), child.wait()).await;
@@ -241,10 +269,15 @@ async fn measure_via_local(
         return (RESULT_TIMEOUT, "代理构造失败".into());
     };
     let wait = Duration::from_millis(timeout_ms.max(5000) + 1000);
-    let Ok(client) = Client::builder().proxy(px).timeout(wait).build() else {
+    let Ok(client) = Client::builder()
+        .proxy(px)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(wait)
+        .build() else {
         return (RESULT_TIMEOUT, "测延迟客户端初始化失败".into());
     };
     let expect_204 = url.to_ascii_lowercase().contains("generate_204");
+    let ok_code = |code: u16| if expect_204 { code == 204 } else { (200..300).contains(&code) };
     // 1. 预热建连（不计入延迟）
     let warm = tokio::select! {
         _ = token.cancelled() => return (RESULT_TIMEOUT, String::new()),
@@ -253,8 +286,7 @@ async fn measure_via_local(
     match warm {
         Ok(r) => {
             let code = r.status().as_u16();
-            let ok = if expect_204 { code == 204 } else { code < 400 };
-            if !ok {
+            if !ok_code(code) {
                 return (RESULT_TIMEOUT, format!("预热 HTTP {code}"));
             }
         }
@@ -270,15 +302,152 @@ async fn measure_via_local(
         Ok(r) => {
             let ms = (t0.elapsed().as_millis().max(1)) as i64;
             let code = r.status().as_u16();
-            let ok = if expect_204 { code == 204 } else { code < 400 };
-            if ok { (ms, String::new()) } else { (RESULT_TIMEOUT, format!("HTTP {code}")) }
+            if ok_code(code) { (ms, String::new()) } else { (RESULT_TIMEOUT, format!("HTTP {code}")) }
         }
         Err(e) => (RESULT_TIMEOUT, format!("测延迟请求失败: {e}")),
     }
 }
 
-pub struct ProbeEngine {
-    rt: tokio::runtime::Runtime,
+const AI_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+const AI_GOOGLE_CONSENT: &str = "CONSENT=YES+1";
+const AI_GOOGLE_SOCS: &str = "SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg";
+const AI_BLOCKED_GPT_GEO: &[&str] = &["CN", "HK", "MO", "RU", "BY", "IR", "KP", "SY", "CU"];
+
+fn ai_host(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())).unwrap_or_default()
+}
+
+fn ai_blocked_body(low: &str) -> bool {
+    [
+        "not available in your country", "not available in your region",
+        "isn't available in your country", "isn’t available in your country",
+        "is not available in your country", "unsupported_country", "unsupported country",
+        "not supported in your country", "currently unavailable in your region",
+        "地区不可用", "不支持您所在的国家", "不支持你所在的国家",
+    ].iter().any(|w| low.contains(w))
+}
+
+fn ai_challenge(final_url: &str, low: &str) -> bool {
+    final_url.contains("google.com/sorry")
+        || final_url.contains("consent.google.com")
+        || low.contains("challenge-platform")
+        || low.contains("cf-chl-")
+        || low.contains("just a moment...")
+        || low.contains("verify you are human")
+}
+
+/// 从 Gemini 页面提取 3 位地区码（与 Python 版 `,2,1,200,"XXX"` 规则一致）
+fn ai_region_code(body: &str) -> Option<String> {
+    let pos = body.find(",2,1,200,\"")?;
+    let code: String = body[pos + 10..].chars().take(3).collect();
+    if code.len() == 3 && code.chars().all(|c| c.is_ascii_uppercase()) { Some(code) } else { None }
+}
+
+/// 流式读取响应正文，最多 max_bytes，且总读取时间不超过 budget。
+/// 避免 Python 版会读完正文而 Rust 5 秒超时导致“地区信息未返回”的假阴性。
+async fn ai_read_body(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    idle_budget: Duration,
+    token: &CancellationToken,
+) -> (String, bool) {
+    let mut stream = resp.bytes_stream();
+    // 与 requests 的 read timeout 一致：只要两段数据之间不超过 idle_budget 就继续读。
+    // 地区码在 Gemini 页面约 87% 处（~825KB），总上限必须足够大，否则慢节点会被截断成“地区信息未返回”。
+    let hard_deadline = Instant::now() + Duration::from_secs(120);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut complete = false;
+    loop {
+        if Instant::now() >= hard_deadline { break; }
+        let step = tokio::select! {
+            _ = token.cancelled() => break,
+            r = tokio::time::timeout(idle_budget, stream.next()) => r,
+        };
+        match step {
+            Ok(Some(Ok(chunk))) => {
+                buf.extend_from_slice(&chunk);
+                if buf.len() >= max_bytes { buf.truncate(max_bytes); complete = true; break; }
+            }
+            Ok(None) => { complete = true; break; }
+            _ => break,
+        }
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), complete)
+}
+
+fn ai_request(client: &Client, url: &str, cookie: Option<&str>) -> reqwest::RequestBuilder {
+    let rb = client.get(url)
+        .header("User-Agent", AI_UA)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.7")
+        .header("Cache-Control", "no-cache");
+    match cookie { Some(c) => rb.header("Cookie", c), None => rb }
+}
+
+/// 发请求并读取正文；返回 (状态码, 最终URL, 正文)。
+/// 连接与读取分开计时，贴近 Python requests 的 (connect, read) 语义。
+async fn ai_get(
+    client: &Client,
+    url: &str,
+    cookie: Option<&str>,
+    send_budget: Duration,
+    read_budget: Duration,
+    token: &CancellationToken,
+) -> Result<(u16, String, String, bool), String> {
+    let resp = tokio::select! {
+        _ = token.cancelled() => return Err("已取消".into()),
+        r = tokio::time::timeout(send_budget, ai_request(client, url, cookie).send()) => match r {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(if e.is_timeout() { "检测超时".into() } else { "连接失败".into() }),
+            Err(_) => return Err("检测超时".into()),
+        },
+    };
+    let status = resp.status().as_u16();
+    let final_url = resp.url().to_string().to_ascii_lowercase();
+    let (body, complete) = ai_read_body(resp, 6 * 1024 * 1024, read_budget, token).await;
+    if token.is_cancelled() { return Err("已取消".into()); }
+    Ok((status, final_url, body, complete))
+}
+
+fn classify_gpt(status: u16, final_url: &str, body: &str) -> (&'static str, String) {
+    let low = body.to_ascii_lowercase();
+    if ai_blocked_body(&low) { return ("blocked", "地区限制".into()); }
+    if ai_challenge(final_url, &low) { return ("challenge", "验证拦截".into()); }
+    if matches!(status, 401 | 403 | 429) { return ("error", format!("HTTP{status}")); }
+    if !(200..400).contains(&status) { return ("error", format!("HTTP{status}")); }
+    let host = ai_host(final_url);
+    let allowed = host == "chatgpt.com" || host.ends_with(".chatgpt.com")
+        || host == "auth.openai.com" || host.ends_with(".auth.openai.com");
+    if !allowed { return ("error", "跳转异常".into()); }
+    if host == "auth.openai.com" || final_url.contains("/auth/login") { return ("login", "需登录".into()); }
+    // 与 Python 版一致：2xx 且落在允许域名即视为可访问，不因正文为空而降级
+    ("ok", "网页可访问".into())
+}
+
+fn classify_gemini(status: u16, final_url: &str, body: &str) -> (&'static str, String) {
+    let low = body.to_ascii_lowercase();
+    if ai_blocked_body(&low) { return ("blocked", "地区限制".into()); }
+    if ai_challenge(final_url, &low) { return ("challenge", "验证拦截".into()); }
+    if matches!(status, 401 | 403 | 429) { return ("error", format!("HTTP{status}")); }
+    if !(200..400).contains(&status) { return ("error", format!("HTTP{status}")); }
+    if final_url.contains("gemini.google.com/faq") { return ("blocked", "地区/服务限制页".into()); }
+    let host = ai_host(final_url);
+    if host == "accounts.google.com" || host.ends_with(".accounts.google.com") {
+        return ("login", "需Google登录".into());
+    }
+    if host != "gemini.google.com" && !host.ends_with(".gemini.google.com") {
+        return ("error", "跳转异常".into());
+    }
+    match ai_region_code(body) {
+        Some(code) if BLOCKED_REGION_CODES.contains(&code.as_str()) => {
+            ("blocked", format!("地区限制:{code}"))
+        }
+        Some(code) => ("ok", format!("地区:{code}")),
+        None => ("unknown", "地区信息未返回".into()),
+    }
+}
+
+pub struct ProbeEngine {    rt: tokio::runtime::Runtime,
     events: Arc<Mutex<Vec<ProbeEvent>>>,
     token: Mutex<Option<CancellationToken>>,
 }
@@ -365,7 +534,7 @@ impl ProbeEngine {
     ) {
         let events = self.events.clone();
         self.rt.spawn_blocking(move || {
-            match crate::session::save_session_atomic(&session_path, settings, &nodes) {
+            match crate::session::save_session_atomic(&session_path, &settings, &nodes) {
                 Ok(cnt) => Self::emit(
                     &events,
                     &Some(ctx),
@@ -725,7 +894,7 @@ impl ProbeEngine {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut child = spawn_hidden_cmd(exe, &arg_refs)
             .map_err(|e| (RESULT_ENV_FAILED, format!("内核启动失败: {e}")))?;
-        let mut stderr_pipe = child.stderr.take();
+        let stderr_tail = child.stderr.take().map(drain_stderr);
 
         tokio::select! {
             _ = token.cancelled() => {
@@ -735,11 +904,9 @@ impl ProbeEngine {
             out = tokio::time::timeout(Duration::from_secs(20), child.wait()) => match out {
                 Ok(Ok(st)) if st.success() => Ok(()),
                 Ok(Ok(_)) => {
-                    let mut err_buf = Vec::new();
-                    if let Some(mut s) = stderr_pipe.take() {
-                        let _ = s.read_to_end(&mut err_buf).await;
-                    }
-                    let msg = String::from_utf8_lossy(&err_buf);
+                    // wait() 返回时管道里可能还有几行未读完，稍等后台读取任务收尾
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let msg = stderr_tail.as_ref().map(|b| b.lock().unwrap().clone()).unwrap_or_default();
                     let tail: String = msg.trim().chars().rev().take(600).collect::<String>().chars().rev().collect();
                     Err((RESULT_CONFIG_INVALID, tail))
                 }
@@ -987,17 +1154,26 @@ impl ProbeEngine {
                     let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) else {
                         return (idx, RESULT_ENV_FAILED, "代理构造失败".into());
                     };
-                    let c = Client::builder()
+                    let secs = (timeout_ms as f64 / 1000.0).max(1.0);
+                    let connect_t = Duration::from_secs_f64(secs.max(5.0));
+                    let read_t = Duration::from_secs_f64(secs.max(6.0));
+                    let Ok(c) = Client::builder()
                         .proxy(px)
-                        .timeout(Duration::from_millis(timeout_ms.max(3000)))
+                        .redirect(reqwest::redirect::Policy::none())
+                        // 与 Python 版一致：连接、读取分别计时，而不是整请求一个总超时
+                        .connect_timeout(connect_t)
+                        .timeout(connect_t + read_t)
                         .build()
-                        .unwrap_or_default();
+                    else {
+                        return (idx, RESULT_ENV_FAILED, "测延迟客户端初始化失败".into());
+                    };
                     let t0 = Instant::now();
                     match tokio::select! {
                         _ = tk.cancelled() => return (idx, RESULT_TIMEOUT, String::new()),
                         r = c.get(&url).send() => r
                     } {
-                        Ok(r) if r.status().as_u16() < 400 => {
+                        // 只认 2xx：3xx 重定向到门户/错误页不能算节点可用
+                        Ok(r) if r.status().is_success() => {
                             (idx, (t0.elapsed().as_millis().max(1)) as i64, String::new())
                         }
                         Ok(r) => (idx, RESULT_TIMEOUT, format!("HTTP {}", r.status())),
@@ -1018,7 +1194,7 @@ impl ProbeEngine {
         }
 
         // Mihomo：wireguard / masque / 链式代理节点改走本地监听 + 预热（与 Python 原版一致），
-        // 其余节点继续走 Clash API + unified-delay，避免首包握手被误判为超时。
+        // 其余节点继续走 Clash API。
         let mut effective: Vec<usize> = valid_batch.to_vec();
         if core_type == "mihomo" {
             let is_tunnel = |i: usize| {
@@ -1121,7 +1297,6 @@ impl ProbeEngine {
                 "allow-lan": false,
                 "mode": "rule",
                 "log-level": "error",
-                "unified-delay": true,
                 "tcp-concurrent": true,
                 "external-controller": format!("127.0.0.1:{api_port}"),
                 "proxies": proxies,
@@ -1166,6 +1341,8 @@ impl ProbeEngine {
             }
             return;
         };
+        // 持续读走 stderr，避免内核日志写满管道后阻塞
+        drop(child.stderr.take().map(drain_stderr));
         let client = Client::builder().no_proxy().build().unwrap_or_default();
         let api_base = format!("http://127.0.0.1:{api_port}");
         if !wait_http_api_ready(&client, &api_base, &mut child, token).await {
@@ -1333,6 +1510,7 @@ impl ProbeEngine {
         };
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut child = spawn_hidden_cmd(exe, &arg_refs).map_err(|e| e.to_string())?;
+        drop(child.stderr.take().map(drain_stderr));
         let ports: Vec<u16> = port_map.values().copied().collect();
         if !wait_all_ports_ready(&ports, &mut child, token).await {
             kill_child(&mut child).await;
@@ -1353,13 +1531,15 @@ impl ProbeEngine {
         let connect_t = Duration::from_secs_f64((timeout_ms as f64 / 1000.0).clamp(5.0, 12.0));
         // 除连接本地代理外，还要覆盖远程握手/响应头阶段，避免假死节点把协程永远挂住
         let req_timeout = connect_t + Duration::from_secs(6);
-        let client = Client::builder()
+        let Ok(client) = Client::builder()
             .proxy(proxy)
             .connect_timeout(connect_t)
             .timeout(req_timeout)
-            .user_agent("Mozilla/5.0 Chrome/130.0")
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
             .build()
-            .unwrap_or_default();
+        else {
+            return (-1.0, "测速客户端初始化失败".into());
+        };
         let resp = tokio::select! {
             _ = token.cancelled() => return (-1.0, String::new()),
             r = client.get(dl_url).send() => match r {
@@ -1370,22 +1550,19 @@ impl ProbeEngine {
         if !resp.status().is_success() {
             return (-1.0, format!("测速 HTTP {}", resp.status()));
         }
-        let expected = resp.content_length();
         let mut stream = resp.bytes_stream();
         let t0 = Instant::now();
         let mut t_first: Option<Instant> = None;
         let mut total_bytes: u64 = 0;
         let dl_deadline = Instant::now() + Duration::from_millis(5500);
-        let mut hit_time = false;
         loop {
             let rem = dl_deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                hit_time = true;
                 break;
             }
             tokio::select! {
                 _ = token.cancelled() => return (-1.0, String::new()),
-                _ = tokio::time::sleep(rem) => { hit_time = true; break; }
+                _ = tokio::time::sleep(rem) => { break; }
                 chunk = stream.next() => match chunk {
                     Some(Ok(b)) => {
                         if !b.is_empty() {
@@ -1397,13 +1574,6 @@ impl ProbeEngine {
                     }
                     Some(Err(e)) => return (-1.0, format!("测速异常: {e}")),
                     None => break,
-                }
-            }
-        }
-        if !hit_time {
-            if let Some(exp) = expected {
-                if exp > 0 && total_bytes < exp {
-                    return (-1.0, format!("下载被截断 ({total_bytes}/{exp} 字节)"));
                 }
             }
         }
@@ -1426,35 +1596,46 @@ impl ProbeEngine {
         let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) else {
             return "GPT✗(代理异常) Gemini✗(代理异常) (?)".into();
         };
-        let stage_budget = Duration::from_secs_f64(((timeout_ms as f64 / 1000.0) * 2.5).clamp(10.0, 15.0));
-        let client = Client::builder()
+        // 与 Python 版一致：单阶段预算 = max(timeout*2.5, 12s)，连接与读取分开计时
+        let secs = timeout_ms as f64 / 1000.0;
+        let stage_budget = Duration::from_secs_f64((secs * 2.5).max(12.0));
+        // 关键：像 requests.Session 一样保存 Cookie。
+        // Google 会先返回 302 + Set-Cookie: GOOGLE_ABUSE_EXEMPTION=...，再重定向；
+        // 不保存 Cookie 就永远在重定向链里打转，被误判为连接失败。
+        let jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
+        if let Ok(u) = url::Url::parse("https://gemini.google.com/") {
+            jar.add_cookie_str(&format!("{AI_GOOGLE_CONSENT}; Path=/"), &u);
+            jar.add_cookie_str(&format!("{AI_GOOGLE_SOCS}; Path=/"), &u);
+        }
+        let Ok(client) = Client::builder()
             .proxy(proxy)
-            .user_agent("Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36")
-            .timeout(stage_budget)
+            .cookie_provider(jar)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::limited(10))
             .build()
-            .unwrap_or_default();
-
-        let mut cf_loc = "?".to_string();
-        let trace_req = tokio::time::timeout(
-            Duration::from_secs(3),
-            client.get("https://chatgpt.com/cdn-cgi/trace").send(),
-        );
-        let trace = tokio::select! {
-            _ = token.cancelled() => return "已取消".into(),
-            r = trace_req => r,
+        else {
+            return "GPT✗(代理异常) Gemini✗(代理异常) (?)".into();
         };
-        if let Ok(Ok(resp)) = trace {
-            let body = tokio::select! {
-                _ = token.cancelled() => return "已取消".into(),
-                b = tokio::time::timeout(Duration::from_secs(3), resp.text()) => b.ok().and_then(|x| x.ok()).unwrap_or_default(),
-            };
-            for line in body.lines() {
-                if let Some(loc) = line.strip_prefix("loc=") {
-                    let up = loc.trim().to_ascii_uppercase();
-                    if up.len() == 2 && up.chars().all(|c| c.is_ascii_alphabetic()) {
-                        cf_loc = up;
+
+        // 1. Cloudflare trace：获取出口地区，供 GPT 兜底判断
+        let mut cf_loc = "?".to_string();
+        if let Ok((st, _u, body, _complete)) = ai_get(
+            &client,
+            "https://chatgpt.com/cdn-cgi/trace",
+            None,
+            Duration::from_secs(6),
+            Duration::from_secs(3),
+            token,
+        ).await {
+            if st == 200 {
+                for line in body.lines() {
+                    if let Some(loc) = line.strip_prefix("loc=") {
+                        let up = loc.trim().to_ascii_uppercase();
+                        if up.len() == 2 && up.chars().all(|c| c.is_ascii_alphabetic()) {
+                            cf_loc = up;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -1462,87 +1643,77 @@ impl ProbeEngine {
             return "已取消".into();
         }
 
-        let gpt_req = tokio::time::timeout(stage_budget, client.get("https://chatgpt.com/").send());
-        let gpt_res = tokio::select! {
-            _ = token.cancelled() => return "已取消".into(),
-            r = gpt_req => r,
-        };
-        let gpt_label = match gpt_res {
-            Ok(Ok(r)) => {
-                let st = r.status().as_u16();
-                let fu = r.url().to_string().to_ascii_lowercase();
-                let body = tokio::select! {
-                    _ = token.cancelled() => return "已取消".into(),
-                    b = tokio::time::timeout(Duration::from_secs(5), r.text()) => b.ok().and_then(|x| x.ok()).unwrap_or_default(),
-                };
-                let low = body.to_ascii_lowercase();
-                if low.contains("unsupported_country") || low.contains("not available in your country") {
-                    "GPT✗(地区限制)".into()
-                } else if low.contains("cf-chl-") || low.contains("just a moment...") {
-                    "GPT✗(验证拦截)".into()
-                } else if st == 200 {
-                    if fu.contains("auth.openai.com") || fu.contains("/auth/login") {
-                        "GPT?(需登录)".into()
-                    } else if body.trim().is_empty() {
-                        "GPT?(网页内容为空)".into()
-                    } else {
-                        "GPT✓(网页可访问)".into()
-                    }
+        // 2. GPT 网页判断
+        let (mut gpt_state, mut gpt_reason) = match ai_get(
+            &client, "https://chatgpt.com/", None, stage_budget, stage_budget, token,
+        ).await {
+            Err(e) => {
+                if e == "已取消" { return e; }
+                ("error", e)
+            }
+            Ok((st, fu, body, complete)) => {
+                if !complete && body.trim().is_empty() {
+                    ("error", "读取超时".to_string())
                 } else {
-                    format!("GPT✗(HTTP{st})")
+                    classify_gpt(st, &fu, &body)
                 }
             }
-            Ok(Err(_)) => "GPT✗(连接失败)".into(),
-            Err(_) => "GPT✗(检测超时)".into(),
+        };
+        // 3. GPT 兜底：网页被 Cloudflare 拦截时改探移动端状态接口（Python 版同款）
+        if gpt_state == "challenge" || (gpt_state == "error" && gpt_reason == "HTTP403") {
+            if let Ok((st, _u, body, _complete)) = ai_get(
+                &client,
+                "https://ios.chat.openai.com/public-api/mobile/server_status/v1",
+                None,
+                stage_budget,
+                Duration::from_secs(5),
+                token,
+            ).await {
+                let low = body.to_ascii_lowercase();
+                if low.contains("unsupported_country") {
+                    gpt_state = "blocked";
+                    gpt_reason = "地区限制".into();
+                } else if st == 200 && !AI_BLOCKED_GPT_GEO.contains(&cf_loc.as_str()) {
+                    gpt_state = "ok";
+                    gpt_reason = "API可用".into();
+                }
+            }
+            if token.is_cancelled() { return "已取消".into(); }
+        }
+
+        // 4. Gemini 网页判断
+        let (gem_state, gem_reason) = match ai_get(
+            &client,
+            "https://gemini.google.com",
+            None,
+            stage_budget,
+            stage_budget,
+            token,
+        ).await {
+            Err(e) => {
+                if e == "已取消" { return e; }
+                ("error", e)
+            }
+            Ok((st, fu, body, complete)) => {
+                let (state, reason) = classify_gemini(st, &fu, &body);
+                // 正文没读完整且没有地区码：这是读取超时，不应伪装成“页面没有地区信息”
+                if state == "unknown" && !complete {
+                    ("error", "读取超时".to_string())
+                } else {
+                    (state, reason)
+                }
+            }
         };
 
-        let gem_req = tokio::time::timeout(
-            stage_budget,
-            client
-                .get("https://gemini.google.com")
-                .header(
-                    "Cookie",
-                    "CONSENT=YES+1; SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
-                )
-                .send(),
-        );
-        let gem_res = tokio::select! {
-            _ = token.cancelled() => return "已取消".into(),
-            r = gem_req => r,
+        let gpt_label = match gpt_state {
+            "ok" => format!("GPT✓({gpt_reason})"),
+            "login" => format!("GPT?({gpt_reason})"),
+            _ => format!("GPT✗({gpt_reason})"),
         };
-        let gem_label = match gem_res {
-            Ok(Ok(r)) => {
-                let st = r.status().as_u16();
-                let fu = r.url().to_string().to_ascii_lowercase();
-                let body = tokio::select! {
-                    _ = token.cancelled() => return "已取消".into(),
-                    b = tokio::time::timeout(Duration::from_secs(5), r.text()) => b.ok().and_then(|x| x.ok()).unwrap_or_default(),
-                };
-                if fu.contains("gemini.google.com/faq") {
-                    "Gemini✗(地区/服务限制页)".into()
-                } else if fu.contains("accounts.google.com") {
-                    "Gemini?(需Google登录)".into()
-                } else if st == 200 {
-                    if let Some(pos) = body.find(",2,1,200,\"") {
-                        let code: String = body[pos + 10..].chars().take(3).collect();
-                        if code.len() == 3 && code.chars().all(|c| c.is_ascii_uppercase()) {
-                            if BLOCKED_REGION_CODES.contains(&code.as_str()) {
-                                format!("Gemini✗(地区限制:{code})")
-                            } else {
-                                format!("Gemini✓(地区:{code})")
-                            }
-                        } else {
-                            "Gemini?(地区信息未返回)".into()
-                        }
-                    } else {
-                        "Gemini?(地区信息未返回)".into()
-                    }
-                } else {
-                    format!("Gemini✗(HTTP{st})")
-                }
-            }
-            Ok(Err(_)) => "Gemini✗(连接失败)".into(),
-            Err(_) => "Gemini✗(检测超时)".into(),
+        let gem_label = match gem_state {
+            "ok" => format!("Gemini✓({gem_reason})"),
+            "login" | "unknown" => format!("Gemini?({gem_reason})"),
+            _ => format!("Gemini✗({gem_reason})"),
         };
         format!("{gpt_label} {gem_label} ({cf_loc})")
     }
@@ -1667,8 +1838,8 @@ impl ProbeEngine {
         };
         let total = cfg.indices.len();
         let workers = if cfg.mode == "speed" { cfg.dl_threads.max(1) } else { 10 };
-        // 加大单批节点数，减少内核反复启动造成的停顿（批越大，切换次数越少）
-        let batch_size = (workers * 4).clamp(120, 200);
+        // 对齐 Python：min(100, max(80, workers*2))，避免单批端口/配置过多拖慢内核启动
+        let batch_size = (workers * 2).clamp(80, 100);
         let done = Arc::new(Mutex::new(0usize));
         let ok = Arc::new(Mutex::new(0usize));
 
@@ -1969,7 +2140,8 @@ impl ProbeEngine {
             let ctx_c = ui_ctx.clone();
             async move {
                 let Ok(tmp) = TempDir::new() else { return };
-                let max_batch = (c_c.dl_threads * 2).clamp(10, 30);
+                // 对齐 Python：min(100, max(40, dl_threads*3))
+                let max_batch = (c_c.dl_threads * 3).clamp(40, 100);
                 let mut bid = 0usize;
                 loop {
                     let Some(first) = rx.recv().await else { break };

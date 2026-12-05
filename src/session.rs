@@ -1,23 +1,30 @@
 use crate::model::{NodeRecord, SessionFile, RESULT_CONFIG_INVALID, RESULT_ENV_FAILED, SESSION_VERSION};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
+// 保存时直接借用节点切片流式写出，避免再构造一份 Vec<Value> 全量树
+#[derive(Serialize)]
+struct SessionOut<'a> {
+    version: i64,
+    settings: &'a HashMap<String, Value>,
+    nodes: &'a [NodeRecord],
+}
+
 pub fn save_session_atomic(
     session_path: &Path,
-    settings: HashMap<String, Value>,
+    settings: &HashMap<String, Value>,
     nodes: &[NodeRecord],
 ) -> Result<usize, String> {
     let tmp_path = session_path.with_extension("json.tmp");
     let bak_path = session_path.with_extension("json.bak");
-    let node_vals: Vec<Value> = nodes.iter().filter_map(|n| serde_json::to_value(n).ok()).collect();
-    let payload = SessionFile { version: SESSION_VERSION, settings, nodes: node_vals };
-
     {
         let file = File::create(&tmp_path).map_err(|e| format!("创建临时会话文件失败: {e}"))?;
         let mut writer = BufWriter::new(file);
+        let payload = SessionOut { version: SESSION_VERSION, settings, nodes };
         serde_json::to_writer(&mut writer, &payload).map_err(|e| format!("序列化失败: {e}"))?;
         writer.flush().map_err(|e| format!("刷新失败: {e}"))?;
         writer.get_ref().sync_all().map_err(|e| format!("fsync 失败: {e}"))?;

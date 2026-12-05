@@ -124,17 +124,45 @@ pub fn deduplicate_nodes(nodes: &mut Vec<NodeRecord>, visible_indices: &[usize])
         }
     }
     if !remapped_global.is_empty() || !remapped_scoped.is_empty() {
-        for n in &mut kept {
-            let dp = n.proxy_dict.get("dialer-proxy").and_then(Value::as_str).unwrap_or("").trim().to_string();
-            if dp.is_empty() { continue; }
-            let scope = n.proxy_dict.get("x-import-id").and_then(Value::as_str).unwrap_or("").to_string();
-            let mapped = if !scope.is_empty() { remapped_scoped.get(&(scope.clone(), dp)) } else { remapped_global.get(&dp) };
-            if let Some((new_dp, new_scope)) = mapped {
-                n.proxy_dict.insert("dialer-proxy".into(), Value::String(new_dp.clone()));
-                if new_scope != &scope {
+        // 统一成 (作用域, 名称) -> (新名称, 新作用域)。
+        // 跨作用域重映射会连带迁移节点自身的 x-import-id，因此必须级联传播到它的下游，
+        // 否则 D -> C -> B 这类三级链在 B 被跨批去重后，C 被迁到 B 的作用域、
+        // 而 D 仍按原作用域查找 C，导致断链（BUG-07）。
+        let mut remap: HashMap<(String, String), (String, String)> = HashMap::new();
+        for (name, (new_name, new_scope)) in remapped_global {
+            remap.insert((String::new(), name), (new_name, new_scope));
+        }
+        for ((scope, name), (new_name, new_scope)) in remapped_scoped {
+            remap.insert((scope, name), (new_name, new_scope));
+        }
+        let mut pending_moves: Vec<((String, String), (String, String))> = Vec::new();
+        // 链式深度有限，多轮传播直到不再变化即可收敛；上限用节点数兜底防止异常环。
+        for _ in 0..kept.len().max(1) {
+            for n in &mut kept {
+                let dp = n.proxy_dict.get("dialer-proxy").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if dp.is_empty() { continue; }
+                let scope = n.proxy_dict.get("x-import-id").and_then(Value::as_str).unwrap_or("").to_string();
+                let Some((new_dp, new_scope)) = remap.get(&(scope.clone(), dp.clone())).cloned() else { continue; };
+                if new_scope != scope {
                     if new_scope.is_empty() { n.proxy_dict.shift_remove("x-import-id"); }
                     else { n.proxy_dict.insert("x-import-id".into(), Value::String(new_scope.clone())); }
+                    let mut names = vec![n.name.trim().to_string()];
+                    if let Some(pn) = n.proxy_dict.get("name").and_then(Value::as_str) {
+                        let pn = pn.trim().to_string();
+                        if !pn.is_empty() && pn != names[0] { names.push(pn); }
+                    }
+                    for nm in names.into_iter().filter(|s| !s.is_empty()) {
+                        pending_moves.push(((scope.clone(), nm.clone()), (nm, new_scope.clone())));
+                    }
                 }
+                if new_dp != dp {
+                    n.proxy_dict.insert("dialer-proxy".into(), Value::String(new_dp));
+                }
+            }
+            // 本轮没有任何节点改变作用域，说明级联已经收敛
+            if pending_moves.is_empty() { break; }
+            for (key, val) in pending_moves.drain(..) {
+                remap.insert(key, val);
             }
         }
     }

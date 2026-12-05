@@ -31,9 +31,11 @@ const STATUS_FILTERS: &[&str] = &[
 fn load_system_cjk_font(ctx: &egui::Context) {
     let candidates: &[&str] = if cfg!(windows) {
         &[
+            // 优先用体积更小的等线/黑体，msyh.ttc 约 19MB，放到最后兜底
+            r"C:\Windows\Fonts\Deng.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
             r"C:\Windows\Fonts\msyh.ttc",
             r"C:\Windows\Fonts\msyhbd.ttc",
-            r"C:\Windows\Fonts\simhei.ttf",
             r"C:\Windows\Fonts\simsun.ttc",
         ]
     } else if cfg!(target_os = "macos") {
@@ -44,7 +46,11 @@ fn load_system_cjk_font(ctx: &egui::Context) {
     } else {
         &[
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
         ]
     };
     // 符号字体：补齐 ✓ ✗ 等中标/符号字符，避免显示成方框
@@ -153,6 +159,45 @@ fn apply_theme(ctx: &egui::Context) {
     ]
     .into();
     ctx.set_style(style);
+}
+
+fn resolve_session_file(app_dir: &std::path::Path) -> PathBuf {
+    let primary = app_dir.join("session_data.json");
+    // 用一次真实写盘探测目录权限：安装到 Program Files 等只读目录时回退到用户数据目录
+    let probe = app_dir.join(".nc_write_probe");
+    let writable = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&probe)
+        .map(|_| {
+            let _ = std::fs::remove_file(&probe);
+            true
+        })
+        .unwrap_or(false);
+    if writable {
+        return primary;
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    };
+    match base {
+        Some(base) => {
+            let dir = base.join("NodesCatch");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                dir.join("session_data.json")
+            } else {
+                primary
+            }
+        }
+        None => primary,
+    }
 }
 
 fn core_key(idx: usize) -> &'static str {
@@ -284,7 +329,7 @@ impl NodesCatchApp {
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let session_file = app_dir.join("session_data.json");
+        let session_file = resolve_session_file(&app_dir);
 
         let mut app = Self {
             delay_core_path: default_core_path(&app_dir, "mihomo"),
@@ -968,7 +1013,6 @@ impl eframe::App for NodesCatchApp {
             // 第一排：管理按钮 + 跳过证书验证复选框 + 测试按钮，等宽等距铺满整行
             let btn_h = 26.0;
             let spacing = 6.0;
-            let n_btns = 14.0_f32;
             // 复选框按真实内容宽度占位（图标 + 间距 + 文字），这样两侧间距与按钮一致，不会偏左
             let cert_text = "跳过证书验证";
             let cert_text_w = ui.fonts(|f| {
@@ -982,7 +1026,6 @@ impl eframe::App for NodesCatchApp {
             });
             let checkbox_w = ui.spacing().icon_width + ui.spacing().icon_spacing + cert_text_w;
             let avail = ui.available_width();
-            let btn_w = ((avail - checkbox_w - spacing * n_btns) / n_btns).max(60.0);
             let neutral_fill = Color32::from_rgb(255, 255, 255);
             let neutral_text = Color32::from_rgb(52, 64, 84);
             let accent_text = Color32::from_rgb(11, 94, 215);
@@ -991,8 +1034,11 @@ impl eframe::App for NodesCatchApp {
                 ui.spacing_mut().item_spacing.x = spacing;
                 ui.spacing_mut().button_padding = egui::vec2(4.0, 4.0);
 
+                // 测试按钮至少保留“一键自动检测”的宽度，管理按钮吃掉剩余宽度，整排右边缘严格对齐
+                let test_btn_w = (((avail - checkbox_w - spacing * 14.0) / 14.0).max(90.0)).min(140.0);
+                let mgmt_btn_w = ((avail - checkbox_w - spacing * 14.0 - 4.0 * test_btn_w) / 10.0).max(60.0);
                 let btn = |ui: &mut egui::Ui, label: &str| -> egui::Response {
-                    toolbar_button(ui, !running, label, btn_w, btn_h, neutral_fill, neutral_text)
+                    toolbar_button(ui, !running, label, mgmt_btn_w, btn_h, neutral_fill, neutral_text)
                 };
 
                 if btn(ui, "粘贴导入")
@@ -1085,10 +1131,10 @@ impl eframe::App for NodesCatchApp {
                     ui,
                     !self.saving,
                     save_label,
-                    btn_w,
+                    mgmt_btn_w,
                     btn_h,
-                    Color32::from_rgb(11, 94, 215),
-                    Color32::WHITE,
+                    neutral_fill,
+                    Color32::from_rgb(203, 45, 45),
                 )
                 .on_hover_text("保存配置与内容 (Ctrl+S)")
                 .clicked()
@@ -1117,7 +1163,7 @@ impl eframe::App for NodesCatchApp {
                     },
                 );
 
-                // 4 个测试按钮：背景与边框和左侧管理按钮一致，仅文字用蓝色
+                // 4 个测试按钮
                 for (m, label) in [
                     ("delay", "延迟测试"),
                     ("speed", "下载测速"),
@@ -1127,7 +1173,7 @@ impl eframe::App for NodesCatchApp {
                     let is_this = self.running_mode.as_deref() == Some(m);
                     let enabled = !running || is_this;
                     let text = if is_this { "停止测试" } else { label };
-                    if toolbar_button(ui, enabled, text, btn_w, btn_h, neutral_fill, accent_text).clicked() {
+                    if toolbar_button(ui, enabled, text, test_btn_w, btn_h, neutral_fill, accent_text).clicked() {
                         self.start_task(m, false, ctx);
                     }
                 }
@@ -2041,7 +2087,7 @@ impl eframe::App for NodesCatchApp {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.engine.cancel();
     }
 }

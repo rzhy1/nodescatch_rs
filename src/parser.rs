@@ -5,7 +5,7 @@ use base64::{
 };
 use indexmap::IndexMap;
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::OnceLock;
@@ -602,9 +602,18 @@ fn is_explicit_http_proxy_uri(link: &str) -> bool {
         return false;
     }
     let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
-    let has_port = parsed.port().is_some();
     let has_proxy_path = matches!(parsed.path(), "" | "/");
-    (has_auth || has_port) && has_proxy_path
+    // 注意：url::Url::port() 会把 443/80 这类默认端口归一化成 None，
+    // 所以这里要直接看原始 authority 里是否写了 ":端口"，否则 https://IP:443 会被误判成网页 URL。
+    let authority = link.trim().split("://").nth(1).unwrap_or("")
+        .split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = authority.rsplit('@').next().unwrap_or(authority);
+    let has_port_text = if host_part.starts_with('[') {
+        host_part.find(']').map(|i| host_part[i + 1..].starts_with(':')).unwrap_or(false)
+    } else {
+        host_part.matches(':').count() == 1
+    };
+    (has_auth || has_port_text) && has_proxy_path
 }
 
 pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Result<(NodeRecord, Vec<String>), String> {
@@ -675,9 +684,12 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
                     .map(ToString::to_string).unwrap_or_else(|| format!("{server}:{port_i}"));
             }
             let aid = extract_int(obj.get("aid"), 0);
-            let tls_on = obj.get("tls").and_then(Value::as_str)
-                .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "tls" | "true" | "1"))
-                .unwrap_or(false);
+            // VMess JSON 的 tls 既可能是字符串 "tls"/"1"，也可能是布尔 true
+            let tls_on = match obj.get("tls") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "tls" | "true" | "1"),
+                _ => false,
+            };
 
             proxy.insert("type".into(), Value::String("vmess".into()));
             proxy.insert("server".into(), Value::String(server));
@@ -1005,7 +1017,9 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
             proxy.insert("port".into(), Value::from(port));
             proxy.insert("private-key".into(), Value::String(priv_k));
             proxy.insert("public-key".into(), Value::String(pub_k));
-            proxy.insert("udp".into(), Value::Bool(true));
+            proxy.insert("udp".into(), Value::Bool(
+                params.get("udp").map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes")).unwrap_or(true),
+            ));
             set_wireguard_address_fields(&mut proxy, &addrs);
             proxy.insert("remote-dns-resolve".into(), Value::Bool(true));
             // 补齐 Cloudflare WARP 等链接常用参数
@@ -1064,6 +1078,15 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
             if proto == "http" && (source_proto == "https" || params.get("tls").map(|s| s == "1" || s == "true").unwrap_or(false)) {
                 proxy.insert("tls".into(), Value::Bool(true));
             }
+            // 链接里显式写了跳过证书校验时按节点保存；没写则跟随全局开关
+            if proto == "http" {
+                let insecure = params.get("skip-cert-verify")
+                    .or_else(|| params.get("allowinsecure"))
+                    .or_else(|| params.get("insecure"))
+                    .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
+                    .unwrap_or(default_insecure);
+                proxy.insert("skip-cert-verify".into(), Value::Bool(insecure));
+            }
             if let Some(sni) = params.get("sni").or_else(|| params.get("peer")) { proxy.insert("sni".into(), Value::String(sni.clone())); }
         }
         "anytls" => {
@@ -1092,19 +1115,74 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
                 h
             } else { raw_main };
             let (server, auth_port) = split_host_port(hp, 0, false)?;
-            let pairs: Vec<(String, String)> = form_urlencoded::parse(q_str.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-            let q_ports: Vec<&str> = pairs.iter().filter(|(k, v)| k.eq_ignore_ascii_case("port") && !v.trim().is_empty()).map(|(_, v)| v.trim()).collect();
-            let port = if let Some(p0) = q_ports.first() {
-                p0.split('-').next().unwrap_or("0").parse::<u16>().unwrap_or(0)
-            } else { auth_port };
-            if !valid_port(port as i64) || u.is_empty() || pw.is_empty() { return Err("Mieru 参数不完整".into()); }
+            let pairs: Vec<(String, String)> =
+                form_urlencoded::parse(q_str.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            if u.is_empty() || pw.is_empty() { return Err("Mieru 参数不完整".into()); }
+
+            // 多端口：URI 里可能重复出现 port/protocol，按顺序配对成端口绑定
+            let port_vals: Vec<&str> = pairs.iter()
+                .filter(|(k, v)| k.eq_ignore_ascii_case("port") && !v.trim().is_empty())
+                .map(|(_, v)| v.trim())
+                .collect();
+            let proto_vals: Vec<String> = pairs.iter()
+                .filter(|(k, v)| k.eq_ignore_ascii_case("protocol") && !v.trim().is_empty())
+                .map(|(_, v)| {
+                    let p = v.trim().to_ascii_uppercase();
+                    if matches!(p.as_str(), "TCP" | "UDP") { p } else { "TCP".to_string() }
+                })
+                .collect();
+
+            let mut bindings: Vec<Value> = Vec::new();
+            let mut first_port: Option<u16> = None;
+            let mut first_proto = String::from("TCP");
+            for (i, raw) in port_vals.iter().enumerate() {
+                let proto = proto_vals.get(i).cloned().unwrap_or_else(|| "TCP".to_string());
+                if raw.contains('-') {
+                    let (a, b) = raw.split_once('-').unwrap();
+                    match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                        (Ok(s), Ok(e)) if valid_port(s as i64) && s <= e => {
+                            if first_port.is_none() { first_port = Some(s); first_proto = proto.clone(); }
+                            bindings.push(json!({"protocol": proto, "portRange": raw}));
+                        }
+                        _ => return Err(format!("Mieru 端口范围非法({raw})")),
+                    }
+                } else {
+                    let p = raw.parse::<u16>().map_err(|_| format!("Mieru 端口非法({raw})"))?;
+                    if !valid_port(p as i64) { return Err(format!("Mieru 端口非法({raw})")); }
+                    if first_port.is_none() { first_port = Some(p); first_proto = proto.clone(); }
+                    bindings.push(json!({"protocol": proto, "port": p}));
+                }
+            }
+            if bindings.is_empty() {
+                if !valid_port(auth_port as i64) { return Err("Mieru 缺少端口".into()); }
+                first_port = Some(auth_port);
+                bindings.push(json!({"protocol": "TCP", "port": auth_port}));
+            }
+
             proxy.insert("type".into(), Value::String("mieru".into()));
             proxy.insert("server".into(), Value::String(server));
-            proxy.insert("port".into(), Value::from(port));
+            proxy.insert("port".into(), Value::from(first_port.unwrap_or(auth_port)));
             proxy.insert("username".into(), Value::String(u));
             proxy.insert("password".into(), Value::String(pw));
-            proxy.insert("transport".into(), Value::String("TCP".into()));
-            proxy.insert("udp".into(), Value::Bool(true));
+            proxy.insert("transport".into(), Value::String(first_proto));
+            proxy.insert("udp".into(), Value::Bool(bindings.iter().any(|b| {
+                b.get("protocol").and_then(Value::as_str) == Some("UDP")
+            })));
+            proxy.insert("x-port-bindings".into(), Value::Array(bindings));
+            for key in ["multiplexing", "handshake-mode", "traffic-pattern"] {
+                if let Some((_, v)) = pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        let val = if key == "handshake-mode" { v.to_ascii_lowercase() } else { v.to_string() };
+                        proxy.insert(key.into(), Value::String(val));
+                    }
+                }
+            }
+            if let Some((_, v)) = pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case("mtu")) {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    if n > 0 { proxy.insert("mtu".into(), Value::from(n)); }
+                }
+            }
         }
         "masque" => {
             let (raw_main, q_str) = main_part.split_once('?').unwrap_or((&main_part, ""));
@@ -1119,6 +1197,20 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
             proxy.insert("private-key".into(), Value::String(priv_k));
             proxy.insert("public-key".into(), Value::String(pub_k));
             proxy.insert("ip".into(), Value::String(params.get("ip").cloned().unwrap_or_else(|| "172.16.0.2".into())));
+            proxy.insert("udp".into(), Value::Bool(
+                params.get("udp").map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes")).unwrap_or(true),
+            ));
+            if let Some(ip6) = params.get("ipv6").filter(|s| !s.trim().is_empty()) {
+                proxy.insert("ipv6".into(), Value::String(ip6.trim().into()));
+            }
+            if let Some(mtu) = params.get("mtu").and_then(|s| s.trim().parse::<u32>().ok()) {
+                if mtu > 0 { proxy.insert("mtu".into(), Value::from(mtu)); }
+            }
+            if let Some(dns) = params.get("dns") {
+                let list: Vec<Value> = dns.split(',').map(str::trim).filter(|x| !x.is_empty())
+                    .map(|x| Value::String(x.to_string())).collect();
+                if !list.is_empty() { proxy.insert("dns".into(), Value::Array(list)); }
+            }
             proxy.insert("remote-dns-resolve".into(), Value::Bool(true));
             if let Some(sni) = params.get("sni").filter(|s| !s.is_empty()) { proxy.insert("sni".into(), Value::String(sni.clone())); }
             else if server.contains("162.159.") || server.contains("2606:4700:") { proxy.insert("sni".into(), Value::String("zt-masque.cloudflareclient.com".into())); }
