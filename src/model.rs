@@ -13,8 +13,11 @@ pub const RESULT_DEP_MISSING: i64 = -5;
 pub const SESSION_VERSION: i64 = 4;
 pub const MAX_SUB_BYTES: usize = 20 * 1024 * 1024;
 
+/// Gemini 网页版（gemini.google.com）不可用地区。
+/// 注意网页版与 API/AI Studio 名单不同：香港、澳门自 2026 年起已支持网页版，
+/// 但 API 仍不支持；这里只用于网页版检测，不能照搬 API 名单。
 pub const BLOCKED_REGION_CODES: &[&str] = &[
-    "CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR", "HKG", "MAC",
+    "CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR", "AFG",
 ];
 
 pub fn result_state_label(state: i64) -> &'static str {
