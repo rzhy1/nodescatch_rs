@@ -1,0 +1,7 @@
+# 独立 Rattle 实验模块；不会改变原 Cargo 工程。
+# 将 anthropics/rattle 仓库克隆到本目录的同级目录 ../rattle。
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle",
+)
