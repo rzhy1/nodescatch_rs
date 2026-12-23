@@ -771,7 +771,15 @@ fn parse_xdrive_opts(params: &QueryParams) -> (Option<serde_json::Map<String, Va
                 if c == '"' { in_str = !in_str; fixed.push(c); continue; }
                 if c == '+' && !in_str { fixed.push(' '); } else { fixed.push(c); }
             }
-            if let Some(a) = try_arr(sec_raw).or_else(|| try_arr(&fixed)) {
+            let parsed_arr = if let Some(a) = try_arr(sec_raw) {
+                Some(a)
+            } else if let Some(a) = try_arr(&fixed) {
+                dirty = true;
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(a) = parsed_arr {
                 xd.insert("secrets".into(), Value::Array(a));
             } else {
                 return (None, dirty);
@@ -1355,7 +1363,7 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
             }
             if net != "tcp" && net != "raw" {
                 proxy.insert("network".into(), Value::String(if net == "kcp" { "mkcp".into() } else { net.clone() }));
-                let path = params.get("path").unwrap_or("/").to_string();
+                let path = params.get("path").filter(|s| !s.is_empty()).unwrap_or("/").to_string();
                 let host = params.get("host").unwrap_or("").to_string();
                 match net.as_str() {
                     "ws" => {
@@ -1653,7 +1661,13 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
             if !multi.is_empty() { proxy.insert("ports".into(), Value::String(multi)); raw_link_dirty = true; }
             if let Some(sni) = params.get("peer").or_else(|| params.get("sni")).or_else(|| params.get("servername")) { proxy.insert("sni".into(), Value::String(sni.to_string())); }
             if let Some(mp) = params.get("mport").filter(|s| !s.is_empty()) { proxy.insert("ports".into(), Value::String(mp.to_string())); }
-            if let Some(obfs) = params.get("obfsparam").filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none")) {
+            let obfs_val = params.get("obfsparam")
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none"))
+                .or_else(|| params.get("obfs").filter(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.eq_ignore_ascii_case("xplus")
+                }));
+            if let Some(obfs) = obfs_val {
                 proxy.insert("obfs".into(), Value::String(obfs.to_string()));
             }
             if let Some(alpn) = params.get("alpn").filter(|s| !s.is_empty()) {

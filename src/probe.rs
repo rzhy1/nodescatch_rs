@@ -13,7 +13,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -315,7 +315,8 @@ async fn probe_xray_caps(exe: &str, dir: &Path, token: &CancellationToken) -> Xr
     let mut timed_out_seen = false;
     let mut cancelled = false;
     let mk_in = |p: u16| json!([{"listen": "127.0.0.1", "port": p, "protocol": "http", "tag": "in"}]);
-    let port = || get_free_ports(1).into_iter().next().unwrap_or(0);
+    let mut free_ports = get_free_ports(5).into_iter();
+    let mut port = || free_ports.next().unwrap_or(0);
     let vless_out = |extra_stream: Value| json!({
         "tag": "out", "protocol": "vless",
         "settings": {"vnext": [{"address": "127.0.0.1", "port": 443,
@@ -366,15 +367,12 @@ async fn probe_xray_caps(exe: &str, dir: &Path, token: &CancellationToken) -> Xr
             }]
         })),
     ];
-    for (name, cfg) in probes {
-        if token.is_cancelled() {
-            cancelled = true;
-            break;
-        }
-        let (cap, timed_out, was_cancelled) =
-            run_xray_cap_probe(exe, probe_dir, name, cfg, token).await;
+    let results = futures_util::future::join_all(probes.into_iter().map(|(name, cfg)| async move {
+        (name, run_xray_cap_probe(exe, probe_dir, name, cfg, token).await)
+    })).await;
+    for (name, (cap, timed_out, was_cancelled)) in results {
+        if token.is_cancelled() || was_cancelled { cancelled = true; }
         if timed_out { timed_out_seen = true; }
-        if was_cancelled { cancelled = true; }
         match name {
             "allow_insecure" => caps.allow_insecure = cap,
             "hysteria2" => caps.hysteria2 = cap,
@@ -536,6 +534,107 @@ fn get_free_ports(count: usize) -> Vec<u16> {
     ports
 }
 
+/// Windows Job Object 兜底：主进程 abort/被强杀时由系统自动清理所有测试内核子进程。
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use tokio::process::Child;
+
+    type Handle = *mut c_void;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: BasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    fn job_handle() -> Option<Handle> {
+        static JOB: OnceLock<usize> = OnceLock::new();
+        let raw = *JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() { return 0; }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return 0;
+            }
+            job as usize
+        });
+        if raw == 0 { None } else { Some(raw as Handle) }
+    }
+
+    pub(super) fn attach(child: &Child) {
+        let Some(pid) = child.id() else { return; };
+        let Some(job) = job_handle() else { return; };
+        unsafe {
+            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc.is_null() { return; }
+            AssignProcessToJobObject(job, proc);
+            CloseHandle(proc);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn struct_size_matches_win32_abi() {
+            let expected = if cfg!(target_pointer_width = "64") { 144 } else { 112 };
+            assert_eq!(std::mem::size_of::<super::JobObjectExtendedLimitInformation>(), expected);
+        }
+    }
+}
+
 fn spawn_hidden_cmd(exe: &str, args: &[&str]) -> std::io::Result<Child> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -550,7 +649,10 @@ fn spawn_hidden_cmd(exe: &str, args: &[&str]) -> std::io::Result<Child> {
     {
         cmd.process_group(0);
     }
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    #[cfg(windows)]
+    win_job::attach(&child);
+    Ok(child)
 }
 
 /// 后台持续读走子进程 stdout/stderr，只保留末尾一段。
@@ -754,10 +856,21 @@ async fn measure_via_local(
         r = client.get(url).timeout(warm_dur).send() => r,
     };
     match warm {
-        Ok(r) => {
+        Ok(mut r) => {
             let code = r.status().as_u16();
             if !ok_code(code) {
                 return (RESULT_TIMEOUT, format!("预热 HTTP {code}"));
+            }
+            // 非 204 预热响应消费一小段正文，避免直接 drop 导致连接无法复用
+            if !expect_204 {
+                let drain = async {
+                    let mut got = 0usize;
+                    while let Ok(Some(c)) = r.chunk().await {
+                        got += c.len();
+                        if got >= 64 * 1024 { break; }
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(500), drain).await;
             }
         }
         Err(e) => return (RESULT_TIMEOUT, format!("预热失败: {e}")),
@@ -896,9 +1009,13 @@ async fn ai_get(
     read_budget: Duration,
     token: &CancellationToken,
 ) -> Result<(u16, String, String, bool), String> {
+    // 请求与读取共享同一阶段总预算，避免慢响应头 + 慢正文叠加到 2 倍预算
+    let deadline = Instant::now() + send_budget.max(read_budget);
+    let send_rem = deadline.saturating_duration_since(Instant::now()).min(send_budget);
+    if send_rem.is_zero() { return Err("检测超时".into()); }
     let resp = tokio::select! {
         _ = token.cancelled() => return Err("已取消".into()),
-        r = tokio::time::timeout(send_budget, ai_request(client, url, cookie).send()) => match r {
+        r = tokio::time::timeout(send_rem, ai_request(client, url, cookie).send()) => match r {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return Err(if e.is_timeout() { "检测超时".into() } else { "连接失败".into() }),
             Err(_) => return Err("检测超时".into()),
@@ -906,7 +1023,9 @@ async fn ai_get(
     };
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string().to_ascii_lowercase();
-    let (body, complete) = ai_read_body(resp, 6 * 1024 * 1024, read_budget, token).await;
+    let read_rem = deadline.saturating_duration_since(Instant::now()).min(read_budget);
+    if read_rem.is_zero() { return Err("检测超时".into()); }
+    let (body, complete) = ai_read_body(resp, 6 * 1024 * 1024, read_rem, token).await;
     if token.is_cancelled() { return Err("已取消".into()); }
     Ok((status, final_url, body, complete))
 }
@@ -948,6 +1067,32 @@ fn classify_gemini(status: u16, final_url: &str, body: &str) -> (&'static str, S
         }
         Some(code) => ("ok", format!("地区:{code}")),
         None => ("unknown", "地区信息未返回".into()),
+    }
+}
+
+fn merge_parse_stats(acc: &mut ParseStats, s: ParseStats) {
+    acc.input_lines += s.input_lines;
+    acc.raw_records += s.raw_records;
+    acc.parsed += s.parsed;
+    acc.unrecognized_lines += s.unrecognized_lines;
+    acc.invalid += s.invalid;
+    acc.unsupported += s.unsupported;
+    acc.providers += s.providers;
+    for (k, v) in s.protocols { *acc.protocols.entry(k).or_default() += v; }
+    for (k, v) in s.failed_protocols { *acc.failed_protocols.entry(k).or_default() += v; }
+    for (k, v) in s.unsupported_protocols { *acc.unsupported_protocols.entry(k).or_default() += v; }
+    for (k, v) in s.warning_protocols { *acc.warning_protocols.entry(k).or_default() += v; }
+    acc.failed_samples.extend(s.failed_samples);
+    acc.warning_samples.extend(s.warning_samples);
+    if acc.failed_samples.len() > 200 { acc.failed_samples.truncate(200); }
+    if acc.warning_samples.len() > 200 { acc.warning_samples.truncate(200); }
+    if !s.yaml_error.is_empty() {
+        if !acc.yaml_error.is_empty() { acc.yaml_error.push('\n'); }
+        acc.yaml_error.push_str(&s.yaml_error);
+    }
+    if !s.format.is_empty() {
+        if acc.format.is_empty() { acc.format = s.format; }
+        else if acc.format != s.format { acc.format = "多文件".into(); }
     }
 }
 
@@ -1002,6 +1147,55 @@ impl ProbeEngine {
         self.rt().spawn_blocking(move || {
             let (nodes, providers, stats) = parse_content_to_nodes(&text, insecure);
             Self::emit(&events, &ui_ctx, ProbeEvent::Imported { nodes, providers, stats });
+        });
+    }
+
+    /// 多文件导入：逐个文件独立解析后合并，单个文件失败只记录诊断并跳过
+    pub fn start_parse_import_files(
+        &self,
+        paths: Vec<PathBuf>,
+        max_bytes: u64,
+        insecure: bool,
+        ctx: egui::Context,
+    ) {
+        let events = self.events.clone();
+        let ui_ctx = Some(ctx);
+        self.rt().spawn_blocking(move || {
+            let mut nodes = Vec::new();
+            let mut providers = Vec::new();
+            let mut total = ParseStats::default();
+            for path in paths {
+                let file_name = path.file_name().and_then(|s| s.to_str())
+                    .unwrap_or("文件").to_string();
+                let res: Result<_, String> = (|| {
+                    if std::fs::metadata(&path).map(|m| m.len() > max_bytes).unwrap_or(false) {
+                        return Err(format!("文件超过 {}MB 上限，无法导入", max_bytes / 1024 / 1024));
+                    }
+                    let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+                    if bytes.len() as u64 > max_bytes {
+                        return Err(format!("文件超过 {}MB 上限，无法导入", max_bytes / 1024 / 1024));
+                    }
+                    let text = decode_subscription_bytes(&bytes, "")?;
+                    Ok(parse_content_to_nodes(&text, insecure))
+                })();
+                match res {
+                    Ok((mut n, mut p, st)) => {
+                        nodes.append(&mut n);
+                        providers.append(&mut p);
+                        merge_parse_stats(&mut total, st);
+                    }
+                    Err(e) => {
+                        total.invalid += 1;
+                        *total.failed_protocols.entry("file".into()).or_default() += 1;
+                        total.failed_samples.push(crate::model::ParseSample {
+                            protocol: "file".into(),
+                            reason: format!("{file_name}: {e}"),
+                            link: path.display().to_string(),
+                        });
+                    }
+                }
+            }
+            Self::emit(&events, &ui_ctx, ProbeEvent::Imported { nodes, providers, stats: total });
         });
     }
 
@@ -1631,7 +1825,9 @@ impl ProbeEngine {
                             continue;
                         }
                     }
-                    if ntype == "ss" && p.get("plugin").is_some() {
+                    if ntype == "ss" && p.get("plugin").and_then(Value::as_str)
+                        .map(|s| !s.trim().is_empty()).unwrap_or(false)
+                    {
                         pre_invalid.push((i, RESULT_UNSUPPORTED, "Xray 模式暂未适配带 plugin 的 SS 节点".into()));
                         continue;
                     }

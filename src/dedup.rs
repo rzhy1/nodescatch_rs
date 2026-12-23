@@ -180,13 +180,9 @@ fn canonical_alpn(v: &Value) -> Vec<String> {
 fn normalize_rate(v: &Value) -> Value {
     match v {
         Value::Number(_) => v.clone(),
-        Value::String(s) => {
-            let t = s.trim().to_ascii_lowercase();
-            let num = t.strip_suffix("mbps").or_else(|| t.strip_suffix('m')).unwrap_or(&t).trim();
-            match num.parse::<u64>() {
-                Ok(n) => Value::from(n),
-                Err(_) => v.clone(),
-            }
+        Value::String(_) => {
+            let parsed = crate::parser::extract_mbps(Some(v), 0);
+            if parsed > 0 { Value::from(parsed) } else { v.clone() }
         }
         _ => v.clone(),
     }
