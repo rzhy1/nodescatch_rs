@@ -24,6 +24,19 @@ const STATUS_FILTERS: &[&str] = &[
     "全部状态", "延迟有效", "速度有效", "GPT✓", "Gemini✓", "GPT/Gem✓", "未测速", "失效/不支持",
 ];
 
+/// 表格每行的派生字段，避免筛选/排序时反复分配临时字符串
+struct RowDerived {
+    proto_upper: String,
+    transport: String,
+    transport_lower: String,
+    tls: &'static str,
+    tls_lower: &'static str,
+    name_ascii: String,
+    server_ascii: String,
+    name_lower: String,
+    server_lower: String,
+}
+
 fn load_system_cjk_font(ctx: &egui::Context) {
     let candidates: &[&str] = if cfg!(windows) {
         &[
@@ -209,6 +222,12 @@ fn resolve_session_file(app_dir: &std::path::Path) -> PathBuf {
     }
 }
 
+/// 把 egui 上下文包装成引擎的重绘回调，核心层不再依赖 egui
+fn repaint_notify(ctx: &egui::Context) -> nodescatch_rs::probe::Notify {
+    let c = ctx.clone();
+    Arc::new(move || c.request_repaint())
+}
+
 fn core_key(idx: usize) -> &'static str {
     match idx {
         1 => "singbox",
@@ -224,6 +243,65 @@ fn default_core_path(app_dir: &PathBuf, core: &str) -> String {
         _ => if cfg!(windows) { "mihomo.exe" } else { "mihomo" },
     };
     app_dir.join(fname).to_string_lossy().into_owned()
+}
+
+/// 探测 Mihomo 版本与构建标签（`mihomo -v`）；失败时对应字段为 None。
+fn mihomo_build_info(exe: &str) -> (Option<(u32, u32, u32)>, Option<bool>) {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("-v");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(out) = cmd.output() else { return (None, None) };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let version = regex::Regex::new(r"(?i)Mihomo(?:\s+Meta)?\s+v(\d+)\.(\d+)\.(\d+)").ok()
+        .and_then(|re| re.captures(&text))
+        .and_then(|c| Some((
+            c.get(1)?.as_str().parse().ok()?,
+            c.get(2)?.as_str().parse().ok()?,
+            c.get(3)?.as_str().parse().ok()?,
+        )));
+    let no_naive = regex::Regex::new(r"(?i)Use tags:\s*([^\r\n]+)").ok()
+        .and_then(|re| re.captures(&text))
+        .map(|c| c.get(1).map(|m| m.as_str().split(',').any(|t| t.trim().eq_ignore_ascii_case("no_naive"))).unwrap_or(false));
+    (version, no_naive)
+}
+
+/// 导出含 Naive 节点的 Clash 配置前确认内核能力。
+/// 返回 (是否阻断, 提示文案)：版本明确过低/启用 no_naive 时阻断；版本未知只提示不阻断。
+fn naive_export_block_reason(nodes: &[NodeRecord], sel: &[usize], exe: &str) -> Option<(bool, String)> {
+    let (valid, dep, _, _) = nodescatch_rs::converter::resolve_chain_for_batch(sel, nodes);
+    let uses_naive = valid.iter().chain(dep.iter()).any(|&i| {
+        nodes.get(i).map(|n| {
+            n.proxy_dict.get("type").and_then(Value::as_str)
+                .map(|s| s.trim().eq_ignore_ascii_case("naive")).unwrap_or(false)
+        }).unwrap_or(false)
+    });
+    if !uses_naive { return None; }
+    let (version, no_naive) = mihomo_build_info(exe);
+    if no_naive == Some(true) {
+        return Some((true, format!(
+            "内置 Mihomo 内核编译时启用了 no_naive 标签，不支持 Naive 协议。\n\n\
+             请更换为 v1.19.36 或更高版本、且未启用 no_naive 的内核。\n\n当前内核：{exe}"
+        )));
+    }
+    match version {
+        Some(v) if v < (1, 19, 36) => Some((true, format!(
+            "所选节点包含 Naive 协议，但内置 Mihomo 内核为 v{}.{}.{}，低于支持 Naive 的 v1.19.36。\n\n\
+             请升级内置 Mihomo 内核到 v1.19.36 或更高版本。\n\n当前内核：{exe}",
+            v.0, v.1, v.2
+        ))),
+        Some(_) => None,
+        None => Some((false, format!(
+            "无法确认 Mihomo 内核版本（{exe}），Naive 协议需 v1.19.36 或更高版本，请自行确认"
+        ))),
+    }
 }
 
 fn toolbar_button(
@@ -270,6 +348,12 @@ struct NodesCatchApp {
     selected_nodes: HashSet<usize>,
     last_clicked_vis_row: Option<usize>,
     col_widths: Vec<f32>,
+    /// 表格派生字段缓存（协议大写/传输/TLS/名称与地址小写），供筛选与排序零分配复用
+    derived: Vec<RowDerived>,
+    /// 测速子集下标 -> 原节点下标；全量快照时为恒等映射
+    probe_idx_map: Vec<usize>,
+    dedup_running: bool,
+    export_running: bool,
 
     engine: ProbeEngine,
     running_mode: Option<String>,
@@ -332,6 +416,9 @@ struct NodesCatchApp {
     confirm_exit_dialog: bool,
     confirm_delete_dialog: Option<ConfirmDeleteInfo>,
     confirm_dead_test: Option<DeadTestConfirm>,
+    pending_providers: Option<Vec<ProviderItem>>,
+    /// 通用提示窗口（导出结果等），标题/正文/是否错误
+    notice_dialog: Option<(String, String, bool)>,
     allow_close_now: bool,
     window_centered: bool,
     center_tries: u8,
@@ -432,7 +519,13 @@ impl NodesCatchApp {
             confirm_exit_dialog: false,
             confirm_delete_dialog: None,
             confirm_dead_test: None,
+            pending_providers: None,
+            notice_dialog: None,
             allow_close_now: false,
+            derived: Vec::new(),
+            probe_idx_map: Vec::new(),
+            dedup_running: false,
+            export_running: false,
             window_centered,
             center_tries: 0,
         };
@@ -441,7 +534,29 @@ impl NodesCatchApp {
     }
 
     fn task_running(&self) -> bool {
-        self.running_mode.is_some() || self.url_importing || self.provider_running || self.parsing_import
+        self.running_mode.is_some() || self.url_importing || self.provider_running || self.parsing_import || self.dedup_running
+    }
+
+    /// 节点表结构或名称/协议等派生字段变化后重建缓存
+    fn rebuild_derived(&mut self) {
+        self.derived = self.nodes.iter().map(|n| {
+            let transport = transport_display(n);
+            RowDerived {
+                proto_upper: n.proto_type.to_ascii_uppercase(),
+                transport_lower: transport.to_ascii_lowercase(),
+                transport,
+                tls: tls_display(n),
+                tls_lower: tls_lower(n),
+                name_ascii: n.name.to_ascii_lowercase(),
+                server_ascii: n.server.to_ascii_lowercase(),
+                name_lower: n.name.to_lowercase(),
+                server_lower: n.server.to_lowercase(),
+            }
+        }).collect();
+    }
+
+    fn ensure_derived(&mut self) {
+        if self.derived.len() != self.nodes.len() { self.rebuild_derived(); }
     }
 
     fn set_temp_status(&mut self, msg: impl Into<String>, secs: f32) {
@@ -475,6 +590,7 @@ impl NodesCatchApp {
     }
 
     fn rebuild_order_and_filters(&mut self) {
+        self.rebuild_derived();
         self.order = (0..self.nodes.len()).collect();
         if let Some(col) = self.sort_col {
             let desc = self.sort_desc;
@@ -498,28 +614,35 @@ impl NodesCatchApp {
         self.apply_filters();
     }
 
-    fn filter_match_ctx(&self) -> (String, String, HashSet<String>) {
+    fn filter_match_ctx(&self) -> (String, String, HashSet<u16>, bool) {
         let name_low = self.filter_name.trim().to_ascii_lowercase();
         let srv_low = self.filter_server.trim().to_ascii_lowercase();
-        let port_set: HashSet<String> = self.filter_port.split([',', '，', ' '])
-            .map(str::trim).filter(|s| !s.is_empty() && *s != "全部端口").map(ToString::to_string).collect();
-        (name_low, srv_low, port_set)
+        // 端口按数值比较，避免逐行 to_string 分配；非法输入视为“无匹配”而不是忽略
+        let mut port_set: HashSet<u16> = HashSet::new();
+        let mut has_port_input = false;
+        for s in self.filter_port.split([',', '，', ' ']).map(str::trim) {
+            if s.is_empty() || s == "全部端口" { continue; }
+            has_port_input = true;
+            if let Ok(p) = s.parse::<u16>() { port_set.insert(p); }
+        }
+        (name_low, srv_low, port_set, has_port_input)
     }
 
-    fn node_matches_filters(&self, idx: usize, name_low: &str, srv_low: &str, port_set: &HashSet<String>, skip: u8) -> bool {
+    fn node_matches_filters(&self, idx: usize, name_low: &str, srv_low: &str, port_set: &HashSet<u16>, has_port_input: bool, skip: u8) -> bool {
         let n = &self.nodes[idx];
-        if skip & FILTER_SKIP_PROTO == 0 && self.filter_proto != "全部协议" && n.proto_type.to_ascii_uppercase() != self.filter_proto {
+        let d = &self.derived[idx];
+        if skip & FILTER_SKIP_PROTO == 0 && self.filter_proto != "全部协议" && d.proto_upper != self.filter_proto {
             return false;
         }
-        if skip & FILTER_SKIP_TRANSPORT == 0 && self.filter_transport != "全部传输" && transport_display(n) != self.filter_transport {
+        if skip & FILTER_SKIP_TRANSPORT == 0 && self.filter_transport != "全部传输" && d.transport != self.filter_transport {
             return false;
         }
-        if skip & FILTER_SKIP_TLS == 0 && self.filter_tls != "全部TLS" && tls_display(n) != self.filter_tls.as_str() {
+        if skip & FILTER_SKIP_TLS == 0 && self.filter_tls != "全部TLS" && d.tls != self.filter_tls.as_str() {
             return false;
         }
-        if !name_low.is_empty() && !contains_ignore_ascii_case(&n.name, name_low) { return false; }
-        if !srv_low.is_empty() && !contains_ignore_ascii_case(&n.server, srv_low) { return false; }
-        if !port_set.is_empty() && !port_set.contains(&n.port.to_string()) { return false; }
+        if !name_low.is_empty() && !d.name_ascii.contains(name_low) { return false; }
+        if !srv_low.is_empty() && !d.server_ascii.contains(srv_low) { return false; }
+        if has_port_input && !port_set.contains(&n.port) { return false; }
         match self.filter_status.as_str() {
             "延迟有效" => n.delay.map(|d| d > 0).unwrap_or(false),
             "速度有效" => n.speed.map(|s| s > 0.0).unwrap_or(false),
@@ -533,12 +656,13 @@ impl NodesCatchApp {
     }
 
     fn reconcile_filter_values(&mut self) {
+        self.ensure_derived();
         for _ in 0..3 {
-            let (name_low, srv_low, port_set) = self.filter_match_ctx();
+            let (name_low, srv_low, port_set, has_port_input) = self.filter_match_ctx();
             let mut proto_set: BTreeSet<String> = BTreeSet::new();
             for &idx in &self.order {
-                if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, FILTER_SKIP_PROTO) {
-                    proto_set.insert(self.nodes[idx].proto_type.to_ascii_uppercase());
+                if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, has_port_input, FILTER_SKIP_PROTO) {
+                    proto_set.insert(self.derived[idx].proto_upper.clone());
                 }
             }
             if self.filter_proto != "全部协议" && !proto_set.contains(&self.filter_proto) {
@@ -547,8 +671,8 @@ impl NodesCatchApp {
             }
             let mut trans_set: BTreeSet<String> = BTreeSet::new();
             for &idx in &self.order {
-                if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, FILTER_SKIP_TRANSPORT) {
-                    trans_set.insert(transport_display(&self.nodes[idx]));
+                if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, has_port_input, FILTER_SKIP_TRANSPORT) {
+                    trans_set.insert(self.derived[idx].transport.clone());
                 }
             }
             if self.filter_transport != "全部传输" && !trans_set.contains(&self.filter_transport) {
@@ -557,8 +681,8 @@ impl NodesCatchApp {
             }
             let mut tls_set: BTreeSet<&'static str> = BTreeSet::new();
             for &idx in &self.order {
-                if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, FILTER_SKIP_TLS) {
-                    tls_set.insert(tls_display(&self.nodes[idx]));
+                if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, has_port_input, FILTER_SKIP_TLS) {
+                    tls_set.insert(self.derived[idx].tls);
                 }
             }
             if self.filter_tls != "全部TLS" && !tls_set.contains(self.filter_tls.as_str()) {
@@ -570,19 +694,20 @@ impl NodesCatchApp {
     }
 
     fn refresh_header_filter_options(&mut self) {
-        let (name_low, srv_low, port_set) = self.filter_match_ctx();
+        self.ensure_derived();
+        let (name_low, srv_low, port_set, has_port_input) = self.filter_match_ctx();
         let mut proto_set: BTreeSet<String> = BTreeSet::new();
         let mut transport_set: BTreeSet<String> = BTreeSet::new();
         let mut tls_set: BTreeSet<String> = BTreeSet::new();
         for &idx in &self.order {
-            if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, FILTER_SKIP_PROTO) {
-                proto_set.insert(self.nodes[idx].proto_type.to_ascii_uppercase());
+            if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, has_port_input, FILTER_SKIP_PROTO) {
+                proto_set.insert(self.derived[idx].proto_upper.clone());
             }
-            if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, FILTER_SKIP_TRANSPORT) {
-                transport_set.insert(transport_display(&self.nodes[idx]));
+            if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, has_port_input, FILTER_SKIP_TRANSPORT) {
+                transport_set.insert(self.derived[idx].transport.clone());
             }
-            if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, FILTER_SKIP_TLS) {
-                tls_set.insert(tls_display(&self.nodes[idx]).to_string());
+            if self.node_matches_filters(idx, &name_low, &srv_low, &port_set, has_port_input, FILTER_SKIP_TLS) {
+                tls_set.insert(self.derived[idx].tls.to_string());
             }
         }
         if self.filter_proto != "全部协议" { proto_set.insert(self.filter_proto.clone()); }
@@ -597,10 +722,11 @@ impl NodesCatchApp {
     }
 
     fn apply_filters(&mut self) {
+        self.ensure_derived();
         self.last_clicked_vis_row = None;
-        let (name_low, srv_low, port_set) = self.filter_match_ctx();
+        let (name_low, srv_low, port_set, has_port_input) = self.filter_match_ctx();
         self.visible_indices = self.order.iter().copied()
-            .filter(|&idx| self.node_matches_filters(idx, &name_low, &srv_low, &port_set, 0))
+            .filter(|&idx| self.node_matches_filters(idx, &name_low, &srv_low, &port_set, has_port_input, 0))
             .collect();
         self.refresh_header_filter_options();
         if !self.task_running() {
@@ -636,17 +762,22 @@ impl NodesCatchApp {
     }
 
     fn apply_sort(&mut self, col: usize, desc: bool) {
-        if matches!(col, 1 | 2 | 4 | 5 | 8) {
-            let mut keyed: Vec<(String, usize)> = self.order.iter().map(|&i| {
-                let n = &self.nodes[i];
-                let k = match col {
-                    1 => n.name.to_lowercase(),
-                    2 => n.server.to_lowercase(),
-                    4 => transport_display(n).to_ascii_lowercase(),
-                    5 => tls_display(n).to_ascii_lowercase(),
-                    _ => n.ai.to_lowercase(),
+        self.ensure_derived();
+        if matches!(col, 1 | 2 | 4 | 5) {
+            let d = &self.derived;
+            self.order.sort_by(|&a, &b| {
+                let (ka, kb) = match col {
+                    1 => (d[a].name_lower.as_str(), d[b].name_lower.as_str()),
+                    2 => (d[a].server_lower.as_str(), d[b].server_lower.as_str()),
+                    4 => (d[a].transport_lower.as_str(), d[b].transport_lower.as_str()),
+                    _ => (d[a].tls_lower, d[b].tls_lower),
                 };
-                (k, i)
+                let ord = ka.cmp(kb).then_with(|| a.cmp(&b));
+                if desc { ord.reverse() } else { ord }
+            });
+        } else if col == 8 {
+            let mut keyed: Vec<(String, usize)> = self.order.iter().map(|&i| {
+                (self.nodes[i].ai.to_lowercase(), i)
             }).collect();
             keyed.sort_by(|a, b| {
                 let ord = a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1));
@@ -672,7 +803,7 @@ impl NodesCatchApp {
         if self.task_running() || text.trim().is_empty() { return; }
         self.parsing_import = true;
         self.status_text = "正在解析导入内容...".into();
-        self.engine.start_parse_import(text.to_string(), self.skip_cert_verify, ctx.clone());
+        self.engine.start_parse_import(text.to_string(), self.skip_cert_verify, repaint_notify(ctx));
     }
 
     fn apply_import(
@@ -680,7 +811,7 @@ impl NodesCatchApp {
         parsed: Vec<NodeRecord>,
         providers: Vec<ProviderItem>,
         stats: ParseStats,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
     ) {
         self.parsing_import = false;
         self.last_stats = Some(stats.clone());
@@ -710,10 +841,8 @@ impl NodesCatchApp {
             self.show_detail_dialog = Some(("导入失败".into(), msg));
         }
         if !providers.is_empty() {
-            self.provider_running = true;
-            self.progress_val = 0.0;
-            self.status_text = format!("检测到 {} 个 proxy-providers，正在并发拉取...", providers.len());
-            self.engine.start_providers(providers, self.skip_cert_verify, self.active_import_proxy(), ctx.clone());
+            self.status_text = format!("检测到 {} 个 proxy-providers，等待确认是否下载", providers.len());
+            self.pending_providers = Some(providers);
         }
     }
 
@@ -785,15 +914,25 @@ impl NodesCatchApp {
         self.progress_val = 0.0;
         self.test_started = Some(std::time::Instant::now());
         self.test_elapsed = None;
+        // 无链式依赖时只带本次要测的节点，避免每次测速都深拷贝全表
+        let (probe_nodes, probe_indices, idx_map) =
+            match nodescatch_rs::probe::build_probe_subset(&self.nodes, &indices) {
+                Some((subset, map)) => {
+                    let local: Vec<usize> = (0..subset.len()).collect();
+                    (subset, local, map)
+                }
+                None => (self.nodes.clone(), indices, (0..self.nodes.len()).collect()),
+            };
+        self.probe_idx_map = idx_map;
         self.engine.start_probe(
-            self.nodes.clone(),
+            probe_nodes,
             ProbeConfig {
                 mode: mode.to_string(),
                 delay_core: d_core,
                 delay_exe: self.delay_core_path.clone(),
                 dl_core,
                 dl_exe: self.dl_core_path.clone(),
-                indices,
+                indices: probe_indices,
                 delay_url: self.delay_url.clone(),
                 dl_url: self.dl_url.clone(),
                 timeout_ms: self.timeout_ms(),
@@ -801,7 +940,7 @@ impl NodesCatchApp {
                 dl_threads: self.dl_threads(),
                 default_insecure: self.skip_cert_verify,
             },
-            ctx.clone(),
+            repaint_notify(ctx),
         );
     }
 
@@ -811,12 +950,15 @@ impl NodesCatchApp {
         for ev in events {
             match ev {
                 ProbeEvent::Delay { idx, delay, err } => {
+                    let idx = self.probe_idx_map.get(idx).copied().unwrap_or(idx);
                     if let Some(n) = self.nodes.get_mut(idx) { n.delay = Some(delay); n.delay_err = err.clone(); n.err_tip = err; }
                 }
                 ProbeEvent::Speed { idx, speed, err } => {
+                    let idx = self.probe_idx_map.get(idx).copied().unwrap_or(idx);
                     if let Some(n) = self.nodes.get_mut(idx) { n.speed = Some(speed); n.speed_err = err; }
                 }
                 ProbeEvent::Ai { idx, ai, err } => {
+                    let idx = self.probe_idx_map.get(idx).copied().unwrap_or(idx);
                     if let Some(n) = self.nodes.get_mut(idx) { n.ai = ai; n.ai_err = err; }
                 }
                 ProbeEvent::Step { done, total, ok } => {
@@ -858,6 +1000,21 @@ impl NodesCatchApp {
                         format!("订阅集完成（成功{ok_cnt}/失败{fail_cnt}），新增 {added} 节点 | 异常: {}", errors.len()),
                         6.0,
                     );
+                }
+                ProbeEvent::DedupDone { nodes, removed } => {
+                    self.dedup_running = false;
+                    self.nodes = nodes;
+                    if removed > 0 {
+                        self.selected_nodes.clear();
+                    }
+                    self.rebuild_order_and_filters();
+                    if removed > 0 { self.mark_dirty(true); }
+                    self.set_temp_status(format!("去重完成（当前筛选范围内移除 {removed} 个重复节点）"), 5.0);
+                }
+                ProbeEvent::JobDone { ok, msg } => {
+                    self.export_running = false;
+                    let title = if ok { "导出成功" } else { "导出失败" };
+                    self.notice_dialog = Some((title.into(), msg, !ok));
                 }
                 ProbeEvent::SaveDone { ok, count, gen, err } => {
                     self.saving = false;
@@ -932,6 +1089,8 @@ impl NodesCatchApp {
             || self.confirm_exit_dialog
             || self.confirm_delete_dialog.is_some()
             || self.confirm_dead_test.is_some()
+            || self.pending_providers.is_some()
+            || self.notice_dialog.is_some()
     }
 
     fn restore_settings(&mut self, s: &HashMap<String, Value>) {
@@ -948,7 +1107,7 @@ impl NodesCatchApp {
         self.saving = true;
         self.status_text = format!("正在后台保存 {} 个节点...", self.nodes.len());
         let ordered: Vec<NodeRecord> = self.order.iter().filter_map(|&i| self.nodes.get(i).cloned()).collect();
-        self.engine.spawn_save_session(self.session_file.clone(), self.collect_settings(), ordered, self.save_gen, ctx.clone());
+        self.engine.spawn_save_session(self.session_file.clone(), self.collect_settings(), ordered, self.save_gen, repaint_notify(ctx));
     }
 
     fn load_session(&mut self) {
@@ -1052,7 +1211,20 @@ impl NodesCatchApp {
         }
     }
 
-    fn export_selected_file(&mut self) {
+    fn mihomo_exe_path(&self) -> String {
+        let mut cands: Vec<String> = Vec::new();
+        if core_key(self.delay_core_idx) == "mihomo" { cands.push(self.delay_core_path.clone()); }
+        if core_key(self.dl_core_idx) == "mihomo" { cands.push(self.dl_core_path.clone()); }
+        cands.push(default_core_path(&self.app_dir, "mihomo"));
+        cands.iter().find(|c| std::path::Path::new(c).is_file()).cloned()
+            .unwrap_or_else(|| cands.into_iter().next().unwrap_or_default())
+    }
+
+    fn export_selected_file(&mut self, ctx: &egui::Context) {
+        if self.export_running {
+            self.set_temp_status("正在导出，请稍候", 3.0);
+            return;
+        }
         let sel: Vec<usize> = self.visible_indices.iter().copied().filter(|i| self.selected_nodes.contains(i)).collect();
         if sel.is_empty() {
             self.set_temp_status("请先在表格中选择要导出的节点", 5.0);
@@ -1069,33 +1241,48 @@ impl NodesCatchApp {
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         let is_b64 = ext == "b64" || fname.ends_with(".b64.txt") || fname.ends_with(".b64");
-        let mut skipped_note = String::new();
-        let (content, count) = if ext == "yaml" || ext == "yml" {
-            let (txt, cnt, skipped) = export_clash_yaml_text(&sel, &self.nodes);
-            if !skipped.is_empty() {
-                skipped_note = format!("；跳过 {} 个（{}）", skipped.len(), skipped[0].1);
+        let snapshot = self.nodes.clone();
+        let mihomo_exe = self.mihomo_exe_path();
+        self.export_running = true;
+        self.set_temp_status("正在后台导出...", 5.0);
+        // 生成与写盘都放到后台，避免大节点表阻塞界面；内核能力探测也放后台，避免卡 UI
+        self.engine.spawn_job(repaint_notify(ctx), move || {
+            let mut skipped_note = String::new();
+            let is_yaml = ext == "yaml" || ext == "yml";
+            if is_yaml {
+                // Naive 需要 Mihomo v1.19.36+：版本过低直接中止，版本未知仅提示不阻断
+                match naive_export_block_reason(&snapshot, &sel, &mihomo_exe) {
+                    Some((true, msg)) => return ProbeEvent::JobDone { ok: false, msg },
+                    Some((false, msg)) => skipped_note = format!("；注意：{msg}"),
+                    None => {}
+                }
             }
-            (txt, cnt)
-        } else {
-            let links: Vec<String> = sel.iter().map(|&i| get_node_share_link(&self.nodes[i])).filter(|l| !l.is_empty()).collect();
-            let cnt = links.len();
-            if cnt < sel.len() {
-                skipped_note = format!("；跳过 {} 个无法生成分享链接的节点", sel.len() - cnt);
+            let (content, count) = if is_yaml {
+                let (txt, cnt, skipped) = export_clash_yaml_text(&sel, &snapshot);
+                if !skipped.is_empty() {
+                    skipped_note = format!("；跳过 {} 个（{}）", skipped.len(), skipped[0].1);
+                }
+                (txt, cnt)
+            } else {
+                let links: Vec<String> = sel.iter().map(|&i| get_node_share_link(&snapshot[i])).filter(|l| !l.is_empty()).collect();
+                let cnt = links.len();
+                if cnt < sel.len() {
+                    skipped_note = format!("；跳过 {} 个无法生成分享链接的节点", sel.len() - cnt);
+                }
+                let raw = links.join("\n");
+                (if is_b64 { base64_encode(&raw) } else { raw }, cnt)
+            };
+            if count == 0 {
+                return ProbeEvent::JobDone { ok: false, msg: format!("所选节点均无法导出{skipped_note}") };
             }
-            let raw = links.join("\n");
-            (if is_b64 { base64_encode(&raw) } else { raw }, cnt)
-        };
-        if count == 0 {
-            self.set_temp_status(format!("所选节点均无法导出{skipped_note}"), 5.0);
-            return;
-        }
-        match std::fs::write(&path, content) {
-            Ok(()) => self.set_temp_status(
-                format!("已导出 {count} 个节点到 {}{skipped_note}", path.display()),
-                6.0,
-            ),
-            Err(e) => self.set_temp_status(format!("导出失败: {e}"), 8.0),
-        }
+            match std::fs::write(&path, content) {
+                Ok(()) => ProbeEvent::JobDone {
+                    ok: true,
+                    msg: format!("已导出 {count} 个节点到 {}{skipped_note}", path.display()),
+                },
+                Err(e) => ProbeEvent::JobDone { ok: false, msg: format!("导出失败: {e}") },
+            }
+        });
     }
 
     fn delete_selected(&mut self) {
@@ -1133,15 +1320,6 @@ fn delay_sort_key(d: Option<i64>) -> i64 {
         Some(n) if n < 0 => 999998,
         Some(n) => n,
     }
-}
-
-fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() { return true; }
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if h.len() < n.len() { return false; }
-    h.windows(n.len())
-        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
 fn speed_sort_key(s: Option<f64>) -> f64 {
@@ -1196,7 +1374,14 @@ fn transport_display(n: &NodeRecord) -> String {
         match proto.as_str() {
             "hysteria2" | "tuic" | "masque" => "quic".into(),
             "wireguard" => "udp".into(),
-            "naive" => if p.get("quic").and_then(Value::as_bool).unwrap_or(false) { "quic".into() } else { "tcp".into() },
+            "naive" => {
+                // Mihomo 配置用 protocol 表示传输模式，分享链接导入用 quic 布尔
+                let quic = match p.get("protocol").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+                    Some(proto) => proto == "quic",
+                    None => p.get("quic").and_then(Value::as_bool).unwrap_or(false),
+                };
+                if quic { "quic".into() } else { "tcp".into() }
+            }
             _ => "tcp".into(),
         }
     };
@@ -1231,10 +1416,23 @@ fn tls_display(n: &NodeRecord) -> &'static str {
     };
     if reality { return "REALITY"; }
     let proto = n.proto_type.to_ascii_lowercase();
-    let forced = matches!(proto.as_str(), "trojan" | "https" | "hysteria" | "hysteria2" | "tuic" | "anytls" | "masque" | "naive");
+    // Naive 的明文 HTTP 模式没有 TLS；其余模式固定走 TLS
+    let naive_plain = proto == "naive"
+        && p.get("protocol").and_then(Value::as_str).map(|s| s.trim().eq_ignore_ascii_case("http")).unwrap_or(false);
+    let forced = !naive_plain
+        && matches!(proto.as_str(), "trojan" | "https" | "hysteria" | "hysteria2" | "tuic" | "anytls" | "masque" | "naive");
     let plugin_tls = p.get("plugin-opts").and_then(Value::as_object)
         .and_then(|o| o.get("tls")).and_then(Value::as_bool).unwrap_or(false);
     if forced || plugin_tls || p.get("tls").and_then(Value::as_bool).unwrap_or(false) { "TLS" } else { "-" }
+}
+
+/// TLS 列的小写排序键，与 tls_display 一一对应
+fn tls_lower(n: &NodeRecord) -> &'static str {
+    match tls_display(n) {
+        "REALITY" => "reality",
+        "TLS" => "tls",
+        other => other,
+    }
 }
 
 fn draw_sort_arrow(painter: &egui::Painter, center: egui::Pos2, desc: bool, color: Color32) {
@@ -1474,23 +1672,21 @@ impl eframe::App for NodesCatchApp {
                                         paths,
                                         LOCAL_IMPORT_MAX_BYTES,
                                         self.skip_cert_verify,
-                                        ctx.clone(),
+                                        repaint_notify(&ctx),
                                     );
                                 }
                             }
                         }
-                        if btn(ui, "去重").clicked() {
+                        if btn(ui, "去重").clicked() && !self.task_running() {
                             let vis = self.visible_indices.clone();
-                            let rm = deduplicate_nodes(&mut self.nodes, &vis);
-                            if rm > 0 {
-                                self.selected_nodes.clear();
-                                self.rebuild_order_and_filters();
-                                self.mark_dirty(true);
-                            }
-                            self.set_temp_status(
-                                format!("去重完成（当前筛选范围内移除 {rm} 个重复节点）"),
-                                5.0,
-                            );
+                            let snapshot = self.nodes.clone();
+                            self.dedup_running = true;
+                            self.set_temp_status("正在后台去重...", 5.0);
+                            self.engine.spawn_job(repaint_notify(&ctx), move || {
+                                let mut v = snapshot;
+                                let removed = deduplicate_nodes(&mut v, &vis);
+                                ProbeEvent::DedupDone { nodes: v, removed }
+                            });
                         }
                         if btn(ui, "删除失效").clicked() {
                             let invalid_set: HashSet<usize> = self.visible_indices.iter().copied()
@@ -1527,7 +1723,7 @@ impl eframe::App for NodesCatchApp {
                             }
                         }
                         if btn(ui, "导出文件").clicked() {
-                            self.export_selected_file();
+                            self.export_selected_file(&ctx);
                         }
                         let save_label = if self.saving { "保存中..." } else { "保存配置" };
                         let (save_fill, save_text) = if self.is_dirty {
@@ -1884,7 +2080,7 @@ impl eframe::App for NodesCatchApp {
                                 let rect = ui.max_rect();
                                 let hit = rect.with_max_x((rect.max.x - 5.0 - arrow_w).max(rect.min.x));
                                 let resp = ui
-                                    .interact(hit, egui::Id::new(("sort_hdr", col_i)), egui::Sense::click())
+                                    .interact(hit, egui::Id::unique(("sort_hdr", col_i)), egui::Sense::click())
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if resp.hovered() && col_i > 0 {
                                     ui.painter().rect_filled(hit, egui::CornerRadius::same(4), Color32::from_rgb(235, 238, 242));
@@ -1915,7 +2111,7 @@ impl eframe::App for NodesCatchApp {
                                         egui::pos2(rect.max.x - 2.0, rect.max.y - 4.0),
                                     );
                                     let btn_resp = ui
-                                        .interact(btn_rect, egui::Id::new(("filter_hdr", col_i)), egui::Sense::click())
+                                        .interact(btn_rect, egui::Id::unique(("filter_hdr", col_i)), egui::Sense::click())
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text("点击筛选");
                                     let active = match kind {
@@ -1943,9 +2139,25 @@ impl eframe::App for NodesCatchApp {
                                         btn_rect.center(),
                                         Color32::from_rgb(207, 34, 46),
                                     );
+                                    let opts: &[String] = match kind {
+                                        0 => &proto_opts,
+                                        1 => &transport_opts,
+                                        _ => &tls_opts,
+                                    };
+                                    let popup_w = opts
+                                        .iter()
+                                        .map(|s| {
+                                            ui.ctx().fonts_mut(|f| {
+                                                f.layout_no_wrap(s.clone(), egui::FontId::proportional(13.5), Color32::PLACEHOLDER)
+                                                    .rect.width()
+                                            })
+                                        })
+                                        .fold(0.0_f32, f32::max)
+                                        .max(120.0)
+                                        + 32.0;
                                     egui::Popup::from_toggle_button_response(&btn_resp)
                                         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-                                        .width(114.0)
+                                        .width(popup_w)
                                         .show(|ui| {
                                             match kind {
                                                 0 => {
@@ -2154,7 +2366,7 @@ impl eframe::App for NodesCatchApp {
                             egui::pos2(x - 4.0, hr.top()),
                             egui::pos2(x + 4.0, hr.bottom()),
                         );
-                        let r_resp = ui.interact(handle_rect, egui::Id::new(("col_resize", i)), egui::Sense::drag());
+                        let r_resp = ui.interact(handle_rect, egui::Id::unique(("col_resize", i)), egui::Sense::drag());
                         let is_dragged = r_resp.dragged();
                         let is_pressed_on = r_resp.is_pointer_button_down_on();
                         let dragging_other = ui.input(|inp| inp.pointer.any_down() || inp.pointer.any_pressed()) && !is_pressed_on;
@@ -2273,7 +2485,7 @@ impl eframe::App for NodesCatchApp {
                             if !u.is_empty() {
                                 self.url_importing = true;
                                 self.status_text = "正在后台下载订阅...".into();
-                                self.engine.start_url_fetch(u, self.active_import_proxy(), ctx.clone());
+                                self.engine.start_url_fetch(u, self.active_import_proxy(), repaint_notify(&ctx));
                                 self.show_url_dialog = false;
                             }
                         }
@@ -2524,11 +2736,12 @@ impl eframe::App for NodesCatchApp {
                                         if !(rec.port as u64 != orig_port && !pd_port_changed) && pd_port > 0 && pd_port <= 65535 { rec.port = pd_port as u16; }
                                         if !(rec.name.trim() != orig_top_name && pd_name == orig_pd_name) && !pd_name.is_empty() { rec.name = pd_name; }
                                         rec.name = rec.name.trim().to_string();
-                                        rec.proxy_dict.insert("type".into(), Value::String(rec.proto_type.clone()));
-                                        rec.proxy_dict.insert("server".into(), Value::String(rec.server.clone()));
-                                        if !pd_port_changed { rec.proxy_dict.insert("port".into(), Value::from(rec.port)); }
-                                        rec.proxy_dict.insert("name".into(), Value::String(rec.name.clone()));
-                                        if let Err(e) = coerce_proxy_fields(&mut rec.proxy_dict) {
+                                        let pd_map = Arc::make_mut(&mut rec.proxy_dict);
+                                        pd_map.insert("type".into(), Value::String(rec.proto_type.clone()));
+                                        pd_map.insert("server".into(), Value::String(rec.server.clone()));
+                                        if !pd_port_changed { pd_map.insert("port".into(), Value::from(rec.port)); }
+                                        pd_map.insert("name".into(), Value::String(rec.name.clone()));
+                                        if let Err(e) = coerce_proxy_fields(Arc::make_mut(&mut rec.proxy_dict)) {
                                             save_err = Some(e);
                                         } else {
                                             if let Some(t) = rec.proxy_dict.get("type").and_then(Value::as_str) { rec.proto_type = t.trim().to_ascii_lowercase(); }
@@ -2540,8 +2753,8 @@ impl eframe::App for NodesCatchApp {
                                         } else if save_err.is_none() {
                                             let cfg_changed = match &orig {
                                                 Some(o) => {
-                                                    let mut a = rec.proxy_dict.clone(); a.shift_remove("name");
-                                                    let mut b = o.proxy_dict.clone(); b.shift_remove("name");
+                                                    let mut a = (*rec.proxy_dict).clone(); a.shift_remove("name");
+                                                    let mut b = (*o.proxy_dict).clone(); b.shift_remove("name");
                                                     a != b || rec.proto_type != o.proto_type.trim().to_ascii_lowercase()
                                                         || rec.server != o.server.trim() || rec.port != o.port
                                                 }
@@ -2562,7 +2775,7 @@ impl eframe::App for NodesCatchApp {
                                                         if oscope != scope.as_str() { continue; }
                                                         let dp = other.proxy_dict.get("dialer-proxy").and_then(Value::as_str).unwrap_or("").trim();
                                                         if dp == old_name {
-                                                            other.proxy_dict.insert("dialer-proxy".into(), Value::String(new_name.clone()));
+                                                            Arc::make_mut(&mut other.proxy_dict).insert("dialer-proxy".into(), Value::String(new_name.clone()));
                                                         }
                                                     }
                                                 }
@@ -2677,6 +2890,55 @@ impl eframe::App for NodesCatchApp {
             }
         }
 
+        if let Some(providers) = self.pending_providers.take() {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new("确认下载远程 Provider")
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .collapsible(false)
+                .resizable(false)
+                .min_width(480.0)
+                .show(&ctx, |ui| {
+                    ui.add_space(8.0);
+                    ui.label(format!("导入内容包含 {} 个 proxy-providers，将联网下载以下地址：", providers.len()));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for p in &providers {
+                            ui.add(egui::Label::new(format!("{}: {}", p.name, p.url)).selectable(true));
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("确认下载").strong().color(Color32::WHITE))
+                            .fill(Color32::from_rgb(9, 105, 218))
+                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(4, 72, 158)))
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .min_size(egui::vec2(96.0, 28.0)))
+                            .clicked()
+                        { confirmed = true; }
+                        ui.add_space(8.0);
+                        if ui.add(egui::Button::new("取消")
+                            .fill(Color32::WHITE)
+                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(208, 215, 222)))
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .min_size(egui::vec2(96.0, 28.0)))
+                            .clicked()
+                        { cancelled = true; }
+                    });
+                    ui.add_space(8.0);
+                });
+            if confirmed {
+                self.provider_running = true;
+                self.progress_val = 0.0;
+                self.status_text = format!("检测到 {} 个 proxy-providers，正在并发拉取...", providers.len());
+                self.engine.start_providers(providers, self.skip_cert_verify, self.active_import_proxy(), repaint_notify(&ctx));
+            } else if cancelled {
+                self.set_temp_status("已取消下载远程 Provider", 5.0);
+            } else {
+                self.pending_providers = Some(providers);
+            }
+        }
+
         if let Some(info) = self.confirm_dead_test.take() {
             let mut confirmed = false;
             let mut cancelled = false;
@@ -2710,6 +2972,47 @@ impl eframe::App for NodesCatchApp {
             else if !cancelled { self.confirm_dead_test = Some(info); }
         }
 
+        if let Some((title, body, is_error)) = self.notice_dialog.clone() {
+            let mut close = false;
+            egui::Window::new(title)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .collapsible(false)
+                .resizable(false)
+                .min_width(460.0)
+                .max_width(460.0)
+                .show(&ctx, |ui| {
+                    ui.add_space(12.0);
+                    let color = if is_error { Color32::from_rgb(164, 14, 38) } else { Color32::from_rgb(10, 12, 14) };
+                    ui.add(egui::Label::new(RichText::new(body).color(color).size(13.5)).wrap());
+                    ui.add_space(14.0);
+                    let bw = 108.0;
+                    let pad = ((ui.available_width() - bw) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        let (fill, text) = if is_error {
+                            (Color32::from_rgb(207, 34, 46), Color32::WHITE)
+                        } else {
+                            (Color32::from_rgb(9, 105, 218), Color32::WHITE)
+                        };
+                        if ui.add(
+                            egui::Button::new(RichText::new("确定").strong().color(text))
+                                .fill(fill)
+                                .stroke(egui::Stroke::new(1.0_f32, fill.gamma_multiply(0.85)))
+                                .corner_radius(egui::CornerRadius::same(5))
+                                .min_size(egui::vec2(bw, 28.0)),
+                        )
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                    ui.add_space(5.0);
+                });
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)) {
+                self.notice_dialog = None;
+            }
+        }
+
         if self.confirm_exit_dialog {
             egui::Window::new("退出提示")
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -2720,25 +3023,34 @@ impl eframe::App for NodesCatchApp {
                     ui.add_space(8.0);
                     ui.label("当前配置或节点内容尚未保存，是否保存后再退出？");
                     ui.add_space(10.0);
+                    // 固定像素宽：左右等宽，中间更窄；整组按可用宽度居中
+                    let (side_w, mid_w, gap) = (106.0_f32, 116.0_f32, 18.0_f32);
+                    let avail = ui.available_width();
+                    let want = side_w * 2.0 + mid_w + gap * 2.0;
+                    // 窗口过窄或 UI 缩放较大时等比收窄，避免溢出被裁切
+                    let scale = if want > avail { (avail / want).max(0.6) } else { 1.0 };
+                    let (side_w, mid_w, gap) = (side_w * scale, mid_w * scale, gap * scale);
+                    let total_w = side_w * 2.0 + mid_w + gap * 2.0;
+                    let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
                     ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.spacing_mut().item_spacing.x = gap;
                         if ui.add(egui::Button::new(RichText::new("保存并退出").strong().color(Color32::WHITE))
                             .fill(Color32::from_rgb(9, 105, 218))
-                            .min_size(egui::vec2(96.0, 28.0)))
+                            .min_size(egui::vec2(side_w, 28.0)))
                             .clicked()
                         {
                             self.confirm_exit_dialog = false;
                             self.allow_close_now = true;
                             self.save_session(&ctx);
                         }
-                        ui.add_space(4.0);
-                        if ui.add(egui::Button::new("不保存直接退出").min_size(egui::vec2(112.0, 28.0))).clicked() {
+                        if ui.add(egui::Button::new("不保存直接退出").min_size(egui::vec2(mid_w, 28.0))).clicked() {
                             self.confirm_exit_dialog = false;
                             self.allow_close_now = true;
                             self.engine.cancel();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        ui.add_space(4.0);
-                        if ui.add(egui::Button::new("取消").min_size(egui::vec2(72.0, 28.0))).clicked() {
+                        if ui.add(egui::Button::new("取消").min_size(egui::vec2(side_w, 28.0))).clicked() {
                             self.confirm_exit_dialog = false;
                         }
                     });

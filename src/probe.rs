@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use tempfile::TempDir;
 
+/// UI 重绘通知回调：核心引擎不再依赖 egui，命令行/其他 UI 也可复用
+pub type Notify = Arc<dyn Fn() + Send + Sync + 'static>;
+
 /// sing-box 1.11+ 起 WireGuard/MASQUE 只能作为 endpoint 挂载，
 /// 旧式 outbound 在 1.13+ 已被移除。返回 (配置, 是否为 endpoint)。
 fn singbox_node_item(
@@ -31,8 +34,8 @@ fn singbox_node_item(
     masque: bool,
 ) -> Option<(Value, bool)> {
     let t = p.get("type").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
-    if modern && (t == "wireguard" || t == "masque") {
-        proxy_dict_to_singbox_endpoint(p, tag).map(|v| (v, true))
+    if modern && (t == "wireguard" || (t == "masque" && masque)) {
+        proxy_dict_to_singbox_endpoint(p, tag, default_insecure).map(|v| (v, true))
     } else {
         proxy_dict_to_singbox_outbound_caps(p, tag, default_insecure, modern, ver_112, masque)
             .map(|v| (v, false))
@@ -133,7 +136,7 @@ fn exe_cache_key(exe: &str) -> String {
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
             format!("{exe}|{size}|{mtime}")
         }
@@ -152,7 +155,7 @@ struct SingboxCaps {
 
 impl Default for SingboxCaps {
     fn default() -> Self {
-        Self { modern: true, ver_112: true, naive: false, snell: false, masque: false }
+        Self { modern: false, ver_112: false, naive: false, snell: false, masque: false }
     }
 }
 
@@ -209,8 +212,86 @@ async fn singbox_caps_uncached(exe: &str) -> ParsedSbCaps {
     ParsedSbCaps { caps, parsed_ok }
 }
 
-fn parse_singbox_version(s: &str) -> Option<(u32, u32)> {
-    let i = s.find("sing-box version")?;
+/// Mihomo 内核能力（Naive outbound 自 v1.19.36 起支持，no_naive 构建除外）。
+#[derive(Debug, Clone, Copy, Default)]
+struct MihomoCaps {
+    version: Option<(u32, u32, u32)>,
+    no_naive: Option<bool>,
+}
+
+static MH_CAPS_CACHE: std::sync::OnceLock<Mutex<HashMap<String, MihomoCaps>>> = std::sync::OnceLock::new();
+fn mh_caps_cache() -> &'static Mutex<HashMap<String, MihomoCaps>> {
+    MH_CAPS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn parse_mihomo_version(s: &str) -> Option<(u32, u32, u32)> {
+    let lower = s.to_ascii_lowercase();
+    let idx = lower.find("mihomo")?;
+    let rest = &s[idx..];
+    let vpos = rest.find(" v").map(|i| i + 1)?;
+    let ver = rest[vpos..].trim_start_matches('v');
+    let end = ver.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(ver.len());
+    let parts: Vec<&str> = ver[..end].split('.').collect();
+    if parts.len() < 3 { return None; }
+    Some((parts[0].parse().ok()?, parts[1].parse().ok()?, parts[2].parse().ok()?))
+}
+
+fn parse_mihomo_no_naive(s: &str) -> Option<bool> {
+    let lower = s.to_ascii_lowercase();
+    let idx = lower.find("use tags:")?;
+    let line = s[idx..].lines().next().unwrap_or("");
+    Some(line["use tags:".len()..].split(',').any(|t| t.trim().eq_ignore_ascii_case("no_naive")))
+}
+
+async fn mihomo_caps(exe: &str) -> Option<MihomoCaps> {
+    let key = exe_cache_key(exe);
+    if let Some(v) = mh_caps_cache().lock().ok().and_then(|g| g.get(&key).copied()) {
+        return Some(v);
+    }
+    let mut cmd = Command::new(exe);
+    cmd.arg("-v").stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await.ok()?.ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).to_string() + "\n" + &String::from_utf8_lossy(&out.stderr);
+    let caps = MihomoCaps {
+        version: parse_mihomo_version(&s),
+        no_naive: parse_mihomo_no_naive(&s),
+    };
+    if caps.version.is_some() || caps.no_naive.is_some() {
+        if let Ok(mut g) = mh_caps_cache().lock() {
+            g.insert(key, caps);
+        }
+    }
+    Some(caps)
+}
+
+/// 返回内核不支持 Naive 的原因；支持时返回 None。
+async fn mihomo_naive_reject(exe: &str) -> Option<String> {
+    let caps = mihomo_caps(exe).await;
+    match caps {
+        Some(c) if c.no_naive == Some(true) => Some(
+            "内置 Mihomo 内核启用了 no_naive 标签，不支持 Naive 协议；请换用 v1.19.36+ 且未启用 no_naive 的内核".into(),
+        ),
+        Some(c) => match c.version {
+            Some(v) if v >= (1, 19, 36) => None,
+            Some(v) => Some(format!(
+                "内置 Mihomo 内核 v{}.{}.{} 低于支持 Naive 的 v1.19.36，请升级内核，或换用 sing-box(1.13+ 含 with_naive_outbound) 测试",
+                v.0, v.1, v.2
+            )),
+            None => Some(
+                "无法识别内置 Mihomo 内核版本，Naive 需要 v1.19.36 或更高版本；请升级内核，或换用 sing-box(1.13+) 测试".into(),
+            ),
+        },
+        None => Some(
+            "无法识别内置 Mihomo 内核版本，Naive 需要 v1.19.36 或更高版本；请升级内核，或换用 sing-box(1.13+) 测试".into(),
+        ),
+    }
+}
+
+fn parse_singbox_version(s: &str) -> Option<(u32, u32)> {    let i = s.find("sing-box version")?;
     let rest = s[i + "sing-box version".len()..].trim_start();
     let dot = rest.find('.')?;
     let major: u32 = rest[..dot].parse().ok()?;
@@ -419,7 +500,7 @@ const XRAY_LEGACY_SS: &[&str] = &[
     "sm4-gcm", "sm4-cfb", "sm4-ctr", "sm4-ofb", "table", "plain", "dummy",
 ];
 
-fn mihomo_static_unsupported_reason(node: &NodeRecord) -> Option<String> {
+fn mihomo_static_unsupported_reason(node: &NodeRecord, naive_reject: Option<&str>) -> Option<String> {
     let p = &node.proxy_dict;
     let ntype = node.proto_type.to_ascii_lowercase();
     let net_raw = p.get("network").and_then(Value::as_str).unwrap_or("tcp").trim().to_ascii_lowercase();
@@ -429,7 +510,9 @@ fn mihomo_static_unsupported_reason(node: &NodeRecord) -> Option<String> {
         return Some(format!("mihomo 内核暂未适配 {net} 传输"));
     }
     if ntype == "naive" {
-        return Some("Mihomo 内核不支持 Naive 协议，请换用 sing-box(1.13+ 含 with_naive_outbound) 测试".into());
+        if let Some(reason) = naive_reject {
+            return Some(reason.to_string());
+        }
     }
     if net == "quic" {
         return Some("Mihomo 内核不支持 V2Ray QUIC 传输".into());
@@ -501,7 +584,41 @@ pub enum ProbeEvent {
         gen: u64,
         err: String,
     },
+    /// 后台去重完成，携带去重后的完整节点表
+    DedupDone {
+        nodes: Vec<NodeRecord>,
+        removed: usize,
+    },
+    /// 后台任务完成（导出等），msg 为最终提示文本
+    JobDone {
+        ok: bool,
+        msg: String,
+    },
     Done { msg: String },
+}
+
+/// 稀疏克隆：整批节点都不含 dialer-proxy 依赖时，只复制被选中的节点，
+/// 避免“只测 5 个却深拷贝全表”。返回 (子集节点, 子集下标 -> 原下标)。
+/// 存在依赖节点时返回 None，调用方退回全量快照，保证解析语义不变。
+pub fn build_probe_subset(
+    nodes: &[NodeRecord],
+    targets: &[usize],
+) -> Option<(Vec<NodeRecord>, Vec<usize>)> {
+    if targets.len() >= nodes.len() {
+        return None;
+    }
+    let any_dialer = nodes.iter().any(|n| {
+        n.proxy_dict.get("dialer-proxy").and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty()).unwrap_or(false)
+    });
+    if any_dialer {
+        return None;
+    }
+    let mut subset = Vec::with_capacity(targets.len());
+    for &i in targets {
+        subset.push(nodes.get(i)?.clone());
+    }
+    Some((subset, targets.to_vec()))
 }
 
 #[derive(Debug, Clone)]
@@ -1141,9 +1258,9 @@ impl ProbeEngine {
     }
 
     /// 在后台线程解析粘贴/文件/订阅内容，避免阻塞 UI 线程
-    pub fn start_parse_import(&self, text: String, insecure: bool, ctx: egui::Context) {
+    pub fn start_parse_import(&self, text: String, insecure: bool, notify: Notify) {
         let events = self.events.clone();
-        let ui_ctx = Some(ctx);
+        let ui_ctx = Some(notify);
         self.rt().spawn_blocking(move || {
             let (nodes, providers, stats) = parse_content_to_nodes(&text, insecure);
             Self::emit(&events, &ui_ctx, ProbeEvent::Imported { nodes, providers, stats });
@@ -1156,10 +1273,10 @@ impl ProbeEngine {
         paths: Vec<PathBuf>,
         max_bytes: u64,
         insecure: bool,
-        ctx: egui::Context,
+        notify: Notify,
     ) {
         let events = self.events.clone();
-        let ui_ctx = Some(ctx);
+        let ui_ctx = Some(notify);
         self.rt().spawn_blocking(move || {
             let mut nodes = Vec::new();
             let mut providers = Vec::new();
@@ -1199,17 +1316,26 @@ impl ProbeEngine {
         });
     }
 
-    fn emit(events: &Arc<Mutex<Vec<ProbeEvent>>>, ctx: &Option<egui::Context>, ev: ProbeEvent) {
-        events.lock().unwrap().push(ev);
-        if let Some(c) = ctx {
-            c.request_repaint();
+    fn emit(events: &Arc<Mutex<Vec<ProbeEvent>>>, notify: &Option<Notify>, ev: ProbeEvent) {
+        {
+            let mut g = events.lock().unwrap();
+            // 进度事件只保留最新一条，避免极端场景下队列堆积
+            match &ev {
+                ProbeEvent::Step { .. } => g.retain(|e| !matches!(e, ProbeEvent::Step { .. })),
+                ProbeEvent::AutoStep { .. } => g.retain(|e| !matches!(e, ProbeEvent::AutoStep { .. })),
+                _ => {}
+            }
+            g.push(ev);
+        }
+        if let Some(f) = notify {
+            f();
         }
     }
 
     // 整批节点因内核/端口启动失败时，统一回传环境失败，避免进度卡死
     fn emit_env_failed(
         events: &Arc<Mutex<Vec<ProbeEvent>>>,
-        ctx: &Option<egui::Context>,
+        ctx: &Option<Notify>,
         idx: usize,
         mode: &str,
         msg: &str,
@@ -1243,14 +1369,14 @@ impl ProbeEngine {
         settings: HashMap<String, Value>,
         nodes: Vec<NodeRecord>,
         gen: u64,
-        ctx: egui::Context,
+        notify: Notify,
     ) {
         let events = self.events.clone();
         self.rt().spawn_blocking(move || {
             match crate::session::save_session_atomic(&session_path, &settings, &nodes) {
                 Ok(cnt) => Self::emit(
                     &events,
-                    &Some(ctx),
+                    &Some(notify),
                     ProbeEvent::SaveDone {
                         ok: true,
                         count: cnt,
@@ -1260,7 +1386,7 @@ impl ProbeEngine {
                 ),
                 Err(e) => Self::emit(
                     &events,
-                    &Some(ctx),
+                    &Some(notify),
                     ProbeEvent::SaveDone {
                         ok: false,
                         count: 0,
@@ -1272,7 +1398,16 @@ impl ProbeEngine {
         });
     }
 
-    pub fn start_url_fetch(&self, url: String, proxy_url: String, ctx: egui::Context) {
+    /// 把耗时任务丢到后台线程，完成后回传一条事件，避免卡住 UI
+    pub fn spawn_job(&self, notify: Notify, job: impl FnOnce() -> ProbeEvent + Send + 'static) {
+        let events = self.events.clone();
+        self.rt().spawn_blocking(move || {
+            let ev = job();
+            Self::emit(&events, &Some(notify), ev);
+        });
+    }
+
+    pub fn start_url_fetch(&self, url: String, proxy_url: String, notify: Notify) {
         self.cancel();
         let tok = CancellationToken::new();
         *self.token.lock().unwrap() = Some(tok.clone());
@@ -1283,8 +1418,8 @@ impl ProbeEngine {
                 return;
             }
             match res {
-                Ok(text) => Self::emit(&events, &Some(ctx), ProbeEvent::UrlFetched { text }),
-                Err(err) => Self::emit(&events, &Some(ctx), ProbeEvent::UrlError { err }),
+                Ok(text) => Self::emit(&events, &Some(notify), ProbeEvent::UrlFetched { text }),
+                Err(err) => Self::emit(&events, &Some(notify), ProbeEvent::UrlError { err }),
             }
         });
     }
@@ -1294,7 +1429,7 @@ impl ProbeEngine {
         providers: Vec<ProviderItem>,
         default_insecure: bool,
         proxy_url: String,
-        ctx: egui::Context,
+        notify: Notify,
     ) {
         self.cancel();
         let tok = CancellationToken::new();
@@ -1332,12 +1467,12 @@ impl ProbeEngine {
                         }).collect();
                         for n in &mut nodes {
                             n.name = format!("{}{}{}", prov.prefix, n.name, prov.suffix);
-                            n.proxy_dict.insert("name".into(), Value::String(n.name.clone()));
+                            Arc::make_mut(&mut n.proxy_dict).insert("name".into(), Value::String(n.name.clone()));
                             n.raw_link.clear();
                             let dp = n.proxy_dict.get("dialer-proxy").and_then(Value::as_str)
                                 .unwrap_or("").trim().to_string();
                             if !dp.is_empty() && raw_names.contains(&dp) {
-                                n.proxy_dict.insert(
+                                Arc::make_mut(&mut n.proxy_dict).insert(
                                     "dialer-proxy".into(),
                                     Value::String(format!("{}{}{}", prov.prefix, dp, prov.suffix)),
                                 );
@@ -1350,7 +1485,7 @@ impl ProbeEngine {
                             let has = n.proxy_dict.get("x-import-id").and_then(Value::as_str)
                                 .map(|s| !s.trim().is_empty()).unwrap_or(false);
                             if !has {
-                                n.proxy_dict.insert("x-import-id".into(), Value::String(prov.parent_scope.clone()));
+                                Arc::make_mut(&mut n.proxy_dict).insert("x-import-id".into(), Value::String(prov.parent_scope.clone()));
                             }
                         }
                     }
@@ -1362,7 +1497,7 @@ impl ProbeEngine {
                                 .unwrap_or("")
                                 .is_empty()
                             {
-                                n.proxy_dict.insert(
+                                Arc::make_mut(&mut n.proxy_dict).insert(
                                     "dialer-proxy".into(),
                                     Value::String(prov.dialer_proxy.clone()),
                                 );
@@ -1386,7 +1521,7 @@ impl ProbeEngine {
                         all_nodes.extend(nodes);
                         Self::emit(
                             &events,
-                            &Some(ctx.clone()),
+                            &Some(notify.clone()),
                             ProbeEvent::ProviderStep {
                                 done,
                                 total,
@@ -1399,7 +1534,7 @@ impl ProbeEngine {
                         errors.push(format!("{pname}: {err}"));
                         Self::emit(
                             &events,
-                            &Some(ctx.clone()),
+                            &Some(notify.clone()),
                             ProbeEvent::ProviderStep {
                                 done,
                                 total,
@@ -1419,7 +1554,7 @@ impl ProbeEngine {
             }
             Self::emit(
                 &events,
-                &Some(ctx),
+                &Some(notify),
                 ProbeEvent::ProviderDone {
                     nodes: all_nodes,
                     ok_cnt,
@@ -1489,12 +1624,12 @@ impl ProbeEngine {
         decode_subscription_bytes(&buf, &ct)
     }
 
-    pub fn start_probe(&self, nodes: Vec<NodeRecord>, cfg: ProbeConfig, ctx: egui::Context) {
+    pub fn start_probe(&self, nodes: Vec<NodeRecord>, cfg: ProbeConfig, notify: Notify) {
         self.cancel();
         let tok = CancellationToken::new();
         *self.token.lock().unwrap() = Some(tok.clone());
         let events = self.events.clone();
-        let ui_ctx = Some(ctx);
+        let ui_ctx = Some(notify);
 
         self.rt().spawn(async move {
             match cfg.mode.as_str() {
@@ -1956,13 +2091,18 @@ impl ProbeEngine {
                 let (mut chain_valid, dep_indices, dep_map, chain_invalid) =
                     resolve_chain_for_batch(indices, all_nodes);
                 pre_invalid.extend(chain_invalid);
+                // Naive 仅在 Mihomo v1.19.36+（且未启用 no_naive）时可用，按内核能力放行
+                let has_naive = chain_valid.iter().chain(dep_indices.iter()).any(|&i| {
+                    all_nodes.get(i).map(|n| n.proto_type.eq_ignore_ascii_case("naive")).unwrap_or(false)
+                });
+                let naive_reject = if has_naive { mihomo_naive_reject(exe).await } else { None };
                 // Mihomo 链式前置预检：先单独校验去重后的前置节点，避免坏前置导致大量链式节点重复二分
                 if !dep_indices.is_empty() {
                     let mut dep_fail: HashMap<usize, (i64, String)> = HashMap::new();
                     let mut dep_check_items = Vec::new();
                     for &d_idx in &dep_indices {
                         let d_node = &all_nodes[d_idx];
-                        if let Some(reason) = mihomo_static_unsupported_reason(d_node) {
+                        if let Some(reason) = mihomo_static_unsupported_reason(d_node, naive_reject.as_deref()) {
                             dep_fail.insert(d_idx, (RESULT_UNSUPPORTED, format!("前置代理({})不支持: {reason}", d_node.name)));
                         } else {
                             dep_check_items.push(d_idx);
@@ -2006,7 +2146,7 @@ impl ProbeEngine {
                     if is_xdrive_node(&all_nodes[i]) {
                         pre_invalid.push((i, RESULT_UNSUPPORTED,
                             "Mihomo 不支持 XDRIVE 传输，请切换为 Xray 内核（v26.10.10+）测试".into()));
-                    } else if let Some(reason) = mihomo_static_unsupported_reason(&all_nodes[i]) {
+                    } else if let Some(reason) = mihomo_static_unsupported_reason(&all_nodes[i], naive_reject.as_deref()) {
                         pre_invalid.push((i, RESULT_UNSUPPORTED, reason));
                     } else {
                         buildable.push(i);
@@ -2106,23 +2246,28 @@ impl ProbeEngine {
                 let port = port_map[&idx];
                 let url = delay_url.to_string();
                 let xdrive = is_xdrive_node(&all_nodes[idx]);
-                tasks.push(tokio::spawn(async move {
-                    let _p = s.acquire().await.ok();
-                    if tk.is_cancelled() {
-                        return (idx, RESULT_TIMEOUT, String::new());
-                    }
-                    // 预热剥离冷启动握手，正式测纯往返；generate_204 严格要求 204（measure_via_local 内部已校验）。
-                    // XDRIVE 首次云盘建连/鉴权较慢，预热放宽到 8s；其余按 Python 版预热 5s、正式 max(timeout,3s)。
-                    let warm = if xdrive { timeout_ms.max(8000) } else { timeout_ms.max(5000) };
-                    let (d, e) = measure_via_local(port, &url, timeout_ms, warm, &tk).await;
-                    (idx, d, e)
-                }));
+                tasks.push(async move {
+                    let task_idx = idx;
+                    let res = tokio::spawn(async move {
+                        let _p = s.acquire().await.ok();
+                        if tk.is_cancelled() {
+                            return (idx, RESULT_TIMEOUT, String::new());
+                        }
+                        // 预热剥离冷启动握手，正式测纯往返；generate_204 严格要求 204（measure_via_local 内部已校验）。
+                        // XDRIVE 首次云盘建连/鉴权较慢，预热放宽到 8s；其余按 Python 版预热 5s、正式 max(timeout,3s)。
+                        let warm = if xdrive { timeout_ms.max(8000) } else { timeout_ms.max(5000) };
+                        let (d, e) = measure_via_local(port, &url, timeout_ms, warm, &tk).await;
+                        (idx, d, e)
+                    }).await;
+                    (task_idx, res)
+                });
             }
             // 按完成顺序回收结果，避免慢节点阻塞其它已完成节点的展示
-            while let Some(res) = tasks.next().await {
-                if let Ok((i, d, e)) = res {
-                    if !token.is_cancelled() {
-                        on_result(i, d, e);
+            while let Some((idx, res)) = tasks.next().await {
+                if !token.is_cancelled() {
+                    match res {
+                        Ok((i, d, e)) => on_result(i, d, e),
+                        Err(_) => on_result(idx, RESULT_ENV_FAILED, "测速子任务异常退出".into()),
                     }
                 }
             }
@@ -2179,16 +2324,21 @@ impl ProbeEngine {
                             let port = port_map[&idx];
                             let url = delay_url.to_string();
                             let ms = timeout_ms;
-                            tasks.push(tokio::spawn(async move {
-                                let _p = s.acquire().await.ok();
-                                let (d, e) = measure_via_local(port, &url, ms, ms.max(5000), &tk).await;
-                                (idx, d, e)
-                            }));
+                            tasks.push(async move {
+                                let task_idx = idx;
+                                let res = tokio::spawn(async move {
+                                    let _p = s.acquire().await.ok();
+                                    let (d, e) = measure_via_local(port, &url, ms, ms.max(5000), &tk).await;
+                                    (idx, d, e)
+                                }).await;
+                                (task_idx, res)
+                            });
                         }
-                        while let Some(res) = tasks.next().await {
-                            if let Ok((i, d, e)) = res {
-                                if !token.is_cancelled() {
-                                    on_result(i, d, e);
+                        while let Some((idx, res)) = tasks.next().await {
+                            if !token.is_cancelled() {
+                                match res {
+                                    Ok((i, d, e)) => on_result(i, d, e),
+                                    Err(_) => on_result(idx, RESULT_ENV_FAILED, "测速子任务异常退出".into()),
                                 }
                             }
                         }
@@ -2331,49 +2481,54 @@ impl ProbeEngine {
             let url = delay_url.to_string();
             let ntype = all_nodes[idx].proto_type.clone();
             let is_mihomo = core_type == "mihomo";
-            tasks.push(tokio::spawn(async move {
-                let _p = s.acquire().await.ok();
-                if tk.is_cancelled() {
-                    return (idx, RESULT_TIMEOUT, String::new());
-                }
-                let req_ms = if is_mihomo
-                    && matches!(ntype.as_str(), "hysteria" | "hysteria2" | "tuic" | "anytls")
-                {
-                    timeout_ms.max(5200)
-                } else {
-                    timeout_ms
-                };
-                let mut query = vec![("timeout", req_ms.to_string()), ("url", url)];
-                if is_mihomo && expect_204 {
-                    query.push(("expected", "204".into()));
-                }
-                let resp = tokio::select! {
-                    _ = tk.cancelled() => return (idx, RESULT_TIMEOUT, String::new()),
-                    r = c.get(format!("{base}/proxies/node_{idx}/delay"))
-                        .query(&query)
-                        .timeout(Duration::from_millis(req_ms + 2000))
-                        .send() => r,
-                };
-                match resp {
-                    Ok(r) if r.status().is_success() => {
-                        let v: Value = r.json().await.unwrap_or(Value::Null);
-                        let d = v.get("delay").and_then(Value::as_i64).unwrap_or(-1);
-                        if d > 0 {
-                            (idx, d, String::new())
-                        } else {
-                            (idx, RESULT_TIMEOUT, "内核返回无效延迟".into())
-                        }
+            tasks.push(async move {
+                let task_idx = idx;
+                let res = tokio::spawn(async move {
+                    let _p = s.acquire().await.ok();
+                    if tk.is_cancelled() {
+                        return (idx, RESULT_TIMEOUT, String::new());
                     }
-                    Ok(r) => (idx, RESULT_TIMEOUT, format!("HTTP {}", r.status())),
-                    Err(e) => (idx, RESULT_TIMEOUT, e.to_string()),
-                }
-            }));
+                    let req_ms = if is_mihomo
+                        && matches!(ntype.as_str(), "hysteria" | "hysteria2" | "tuic" | "anytls")
+                    {
+                        timeout_ms.max(5200)
+                    } else {
+                        timeout_ms
+                    };
+                    let mut query = vec![("timeout", req_ms.to_string()), ("url", url)];
+                    if is_mihomo && expect_204 {
+                        query.push(("expected", "204".into()));
+                    }
+                    let resp = tokio::select! {
+                        _ = tk.cancelled() => return (idx, RESULT_TIMEOUT, String::new()),
+                        r = c.get(format!("{base}/proxies/node_{idx}/delay"))
+                            .query(&query)
+                            .timeout(Duration::from_millis(req_ms + 2000))
+                            .send() => r,
+                    };
+                    match resp {
+                        Ok(r) if r.status().is_success() => {
+                            let v: Value = r.json().await.unwrap_or(Value::Null);
+                            let d = v.get("delay").and_then(Value::as_i64).unwrap_or(-1);
+                            if d > 0 {
+                                (idx, d, String::new())
+                            } else {
+                                (idx, RESULT_TIMEOUT, "内核返回无效延迟".into())
+                            }
+                        }
+                        Ok(r) => (idx, RESULT_TIMEOUT, format!("HTTP {}", r.status())),
+                        Err(e) => (idx, RESULT_TIMEOUT, e.to_string()),
+                    }
+                }).await;
+                (task_idx, res)
+            });
         }
         // 按完成顺序回收结果，已完成的节点立即刷新到界面，不被慢节点阻塞
-        while let Some(res) = tasks.next().await {
-            if let Ok((i, d, e)) = res {
-                if !token.is_cancelled() {
-                    on_result(i, d, e);
+        while let Some((idx, res)) = tasks.next().await {
+            if !token.is_cancelled() {
+                match res {
+                    Ok((i, d, e)) => on_result(i, d, e),
+                    Err(_) => on_result(idx, RESULT_ENV_FAILED, "测速子任务异常退出".into()),
                 }
             }
         }
@@ -2771,7 +2926,7 @@ impl ProbeEngine {
         cfg: ProbeConfig,
         token: CancellationToken,
         events: Arc<Mutex<Vec<ProbeEvent>>>,
-        ui_ctx: Option<egui::Context>,
+        ui_ctx: Option<Notify>,
     ) {
         let Ok(tmp) = TempDir::new() else {
             Self::emit(&events, &ui_ctx, ProbeEvent::Done { msg: "创建临时目录失败".into() });
@@ -2878,7 +3033,7 @@ impl ProbeEngine {
         cfg: ProbeConfig,
         token: CancellationToken,
         events: Arc<Mutex<Vec<ProbeEvent>>>,
-        ui_ctx: Option<egui::Context>,
+        ui_ctx: Option<Notify>,
     ) {
         let Ok(tmp) = TempDir::new() else {
             Self::emit(&events, &ui_ctx, ProbeEvent::Done { msg: "创建临时目录失败".into() });
@@ -3063,7 +3218,7 @@ impl ProbeEngine {
         cfg: ProbeConfig,
         token: CancellationToken,
         events: Arc<Mutex<Vec<ProbeEvent>>>,
-        ui_ctx: Option<egui::Context>,
+        ui_ctx: Option<Notify>,
     ) {
         let total = cfg.indices.len();
         let two_phase = total >= 1500;
@@ -3088,7 +3243,7 @@ impl ProbeEngine {
         fn emit_auto(
             st: &Arc<Mutex<Stats>>,
             ev: &Arc<Mutex<Vec<ProbeEvent>>>,
-            ctx: &Option<egui::Context>,
+            ctx: &Option<Notify>,
         ) {
             let s = st.lock().unwrap();
             ProbeEngine::emit(
@@ -3421,7 +3576,7 @@ mod tests {
             proto_type: proto.into(), name: proto.into(), server: "1.2.3.4".into(), port: 443,
             delay: None, speed: None, ai: String::new(), err_tip: String::new(),
             delay_err: String::new(), speed_err: String::new(), ai_err: String::new(),
-            raw_link: String::new(), proxy_dict: p,
+            raw_link: String::new(), proxy_dict: Arc::new(p),
         }
     }
 
@@ -3434,10 +3589,23 @@ mod tests {
 
     #[test]
     fn mihomo_static_rejects_unsupported_features() {
-        assert!(mihomo_static_unsupported_reason(&node("naive", None)).is_some());
-        assert!(mihomo_static_unsupported_reason(&node("vless", Some("quic"))).is_some());
-        assert!(mihomo_static_unsupported_reason(&node("vless", Some("kcp"))).is_some());
-        assert!(mihomo_static_unsupported_reason(&node("vmess", Some("kcp"))).is_none());
-        assert!(mihomo_static_unsupported_reason(&node("vless", Some("ws"))).is_none());
+        // Naive 由内核能力决定：能力不足时给出内核不支持原因，v1.19.36+ 放行
+        assert!(mihomo_static_unsupported_reason(&node("naive", None), Some("内核版本过低")).is_some());
+        assert!(mihomo_static_unsupported_reason(&node("naive", None), None).is_none());
+        assert!(mihomo_static_unsupported_reason(&node("vless", Some("quic")), None).is_some());
+        assert!(mihomo_static_unsupported_reason(&node("vless", Some("kcp")), None).is_some());
+        assert!(mihomo_static_unsupported_reason(&node("vmess", Some("kcp")), None).is_none());
+        assert!(mihomo_static_unsupported_reason(&node("vless", Some("ws")), None).is_none());
+    }
+
+    #[test]
+    fn mihomo_version_and_tags_parse() {
+        let s = "Mihomo Meta v1.19.36 windows amd64 with go1.26.12\nUse tags: with_gvisor";
+        assert_eq!(parse_mihomo_version(s), Some((1, 19, 36)));
+        assert_eq!(parse_mihomo_no_naive(s), Some(false));
+        let s2 = "Mihomo v1.19.20\nUse tags: with_gvisor, no_naive";
+        assert_eq!(parse_mihomo_version(s2), Some((1, 19, 20)));
+        assert_eq!(parse_mihomo_no_naive(s2), Some(true));
+        assert_eq!(parse_mihomo_version("unknown"), None);
     }
 }

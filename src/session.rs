@@ -3,7 +3,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 // 保存时直接借用节点切片流式写出，避免再构造一份 Vec<Value> 全量树
@@ -21,6 +21,22 @@ pub fn save_session_atomic(
 ) -> Result<usize, String> {
     let tmp_path = session_path.with_extension("json.tmp");
     let bak_path = session_path.with_extension("json.bak");
+    if let Ok(bytes) = fs::read(session_path) {
+        if let Ok(meta) = serde_json::from_slice::<SessionFileRef>(&bytes) {
+            if meta.version > SESSION_VERSION {
+                return Err(format!(
+                    "现有会话文件版本({})高于当前程序支持的版本({})，已拒绝覆盖",
+                    meta.version, SESSION_VERSION
+                ));
+            }
+        }
+        // 只有主文件结构完整且无坏节点时才更新 .bak，避免用不完整数据覆盖更完整的备份
+        if let Ok((_, _, skipped, _)) = parse_session_bytes(&bytes) {
+            if skipped == 0 {
+                let _ = fs::copy(session_path, &bak_path);
+            }
+        }
+    }
     {
         let file = File::create(&tmp_path).map_err(|e| format!("创建临时会话文件失败: {e}"))?;
         // 会话文件通常有几 MB，加大缓冲显著减少写系统调用
@@ -31,19 +47,30 @@ pub fn save_session_atomic(
         writer.get_ref().sync_all().map_err(|e| format!("fsync 失败: {e}"))?;
     }
 
-    if session_path.exists() {
-        if let Ok(f) = File::open(session_path) {
-            // 只校验“顶层是合法 JSON 对象”：用 IgnoredAny 跳过各字段内容，
-            // 避免为了备份前的一次校验把整棵节点树完整解析一遍。
-            if serde_json::from_reader::<_, HashMap<String, serde::de::IgnoredAny>>(BufReader::new(f)).is_ok() {
-                let _ = fs::copy(session_path, &bak_path);
+    // Windows 下杀毒软件可能短时占用目标文件，rename 失败时短暂重试
+    let mut last_err = None;
+    let mut renamed = false;
+    for attempt in 0..5 {
+        match fs::rename(&tmp_path, session_path) {
+            Ok(()) => {
+                renamed = true;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
             }
         }
     }
-    fs::rename(&tmp_path, session_path).map_err(|e| {
+    if !renamed {
         let _ = fs::remove_file(&tmp_path);
-        format!("替换会话文件失败: {e}")
-    })?;
+        return Err(format!(
+            "替换会话文件失败: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ));
+    }
     Ok(nodes.len())
 }
 
@@ -59,6 +86,17 @@ pub fn load_session_file(
     // 整体读入后逐节点直接从原始 JSON 片段反序列化：
     // 节点先用 RawValue 借位，避免先构建一遍 Value 树再转换。
     let primary_bytes = fs::read(session_path).ok();
+    // 未来版本的会话文件不可回退到 .bak 继续运行，避免保存时覆盖新版本数据
+    if let Some(bytes) = primary_bytes.as_deref() {
+        if let Ok(meta) = serde_json::from_slice::<SessionFileRef>(bytes) {
+            if meta.version > SESSION_VERSION {
+                return Err(format!(
+                    "会话文件版本({})高于当前程序支持的版本({})，已拒绝加载以避免覆盖数据",
+                    meta.version, SESSION_VERSION
+                ));
+            }
+        }
+    }
     let (settings, nodes, skipped, migrated) =
         match primary_bytes.as_deref().map(parse_session_bytes) {
             Some(Ok(parsed)) => parsed,
@@ -86,6 +124,12 @@ fn parse_session_bytes(
     bytes: &[u8],
 ) -> Result<(HashMap<String, Value>, Vec<NodeRecord>, usize, usize), String> {
     let parsed: SessionFileRef<'_> = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if parsed.version > SESSION_VERSION {
+        return Err(format!(
+            "会话文件版本({})高于当前程序支持的版本({})",
+            parsed.version, SESSION_VERSION
+        ));
+    }
     let legacy = parsed.version < SESSION_VERSION;
     let mut nodes = Vec::with_capacity(parsed.nodes.len());
     let (mut skipped, mut migrated) = (0usize, 0usize);

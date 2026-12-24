@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 #[allow(dead_code)]
 pub const RESULT_OK: i64 = 0;
 pub const RESULT_TIMEOUT: i64 = -1;
@@ -58,7 +59,8 @@ pub struct NodeRecord {
     #[serde(default)]
     pub raw_link: String,
 
-    pub proxy_dict: IndexMap<String, Value>,
+    /// 只读共享：拷贝节点（测速快照/保存/导出）时只增加引用计数，写入走 COW
+    pub proxy_dict: Arc<IndexMap<String, Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

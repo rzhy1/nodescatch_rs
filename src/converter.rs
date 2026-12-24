@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+#[cfg(test)]
+use std::sync::Arc;
 
 /// 已是小写时直接借用，避免每个节点都复制一遍类型/网络名。
 fn lower_cow(s: &str) -> Cow<'_, str> {
@@ -229,15 +231,15 @@ fn alpn_or_h3(v: Option<&Value>) -> Vec<Value> {
     let items: Vec<Value> = match v {
         Some(Value::Array(a)) => a
             .iter()
-            .map(|x| json_scalar_to_string(x).trim().to_string())
+            .map(|x| json_scalar_to_string(x).trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .map(Value::String)
             .collect(),
         Some(Value::String(s)) => s
             .split(',')
-            .map(str::trim)
+            .map(|x| x.trim().to_ascii_lowercase())
             .filter(|x| !x.is_empty())
-            .map(|x| Value::String(x.to_string()))
+            .map(Value::String)
             .collect(),
         _ => Vec::new(),
     };
@@ -362,6 +364,183 @@ fn normalize_cert_sha256(value: &str) -> String {
     }
 }
 
+/// Naive 的 QUIC 模式：Mihomo 配置用 protocol，分享链接解析用 quic 布尔。
+fn naive_is_quic(p: &IndexMap<String, Value>) -> bool {
+    match p.get("protocol").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        Some(proto) => proto == "quic",
+        None => p.get("quic").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+fn naive_ech_enabled(v: Option<&Value>) -> bool {
+    let Some(Value::Object(o)) = v else { return false };
+    match o.get("enable") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        _ => false,
+    }
+}
+
+/// 把 Mihomo 的 "K: V\r\n" extra-headers 字符串或对象统一成映射（供 sing-box 使用）。
+fn naive_headers_to_map(v: &Value) -> Option<Map<String, Value>> {
+    match v {
+        Value::Object(o) => {
+            let mut m = Map::new();
+            for (k, val) in o {
+                let key = k.trim();
+                if key.is_empty() || matches!(val, Value::Null) { continue; }
+                m.insert(key.to_string(), Value::String(json_scalar_to_string(val).trim().to_string()));
+            }
+            Some(m)
+        }
+        Value::String(s) => {
+            let mut m = Map::new();
+            for line in s.split(['\r', '\n']) {
+                let Some((k, val)) = line.split_once(':') else { continue };
+                let k = k.trim();
+                if k.is_empty() { continue; }
+                m.insert(k.to_string(), Value::String(val.trim().to_string()));
+            }
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
+/// 按 Mihomo v1.19.36+ 的 Naive outbound 字段规范做规整与校验。
+/// Mihomo 的 Naive 由 Chromium 网络栈实现，没有 tls/skip-cert-verify/alpn 等通用 TLS 字段，
+/// 传输模式用 protocol(https/http/quic)，extra-headers 必须是 "K: V\r\n" 字符串。
+fn normalize_mihomo_naive(clean: &mut IndexMap<String, Value>) -> Result<(), String> {
+    let server = clean.get("server").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if server.is_empty() { return Err("Naive 缺少服务器地址(server)".into()); }
+    clean.insert("server".into(), Value::String(server));
+
+    let port = match clean.get("port") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    let Some(port) = port else { return Err("Naive 端口缺失或非法(port)".into()) };
+    if !(1..=65535).contains(&port) { return Err(format!("Naive 端口超出范围({port})")); }
+    clean.insert("port".into(), Value::from(port));
+
+    let protocol = match clean.get("protocol").and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+    {
+        Some(p) => p,
+        None => if clean.get("quic").map(|v| is_truthy(Some(v))).unwrap_or(false) { "quic".into() } else { "https".into() },
+    };
+    if !matches!(protocol.as_str(), "https" | "http" | "quic") {
+        return Err(format!("Naive protocol 非法({protocol})，仅支持 https/http/quic"));
+    }
+    clean.insert("protocol".into(), Value::String(protocol.clone()));
+    clean.shift_remove("quic");
+
+    let sni = clean.get("sni").or_else(|| clean.get("servername"))
+        .and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    if sni.is_empty() { clean.shift_remove("sni"); } else { clean.insert("sni".into(), Value::String(sni)); }
+    clean.shift_remove("servername");
+
+    let user = clean.get("username").map(json_scalar_to_string).unwrap_or_default();
+    let pass = clean.get("password").map(json_scalar_to_string).unwrap_or_default();
+    if user.is_empty() { clean.shift_remove("username"); } else { clean.insert("username".into(), Value::String(user.clone())); }
+    if pass.is_empty() { clean.shift_remove("password"); } else { clean.insert("password".into(), Value::String(pass.clone())); }
+    if user.is_empty() != pass.is_empty() {
+        return Err("Naive 认证信息不完整(username/password 需同时提供)".into());
+    }
+
+    match clean.get("extra-headers").cloned() {
+        Some(Value::Object(o)) => {
+            // 跳过空键、Null 值与含 CR/LF/冒号的项，避免破坏 header 行格式
+            let joined = o.iter().filter(|(k, v)| {
+                let key = k.trim();
+                !key.is_empty()
+                    && !key.contains(':')
+                    && !key.contains(['\r', '\n'])
+                    && !matches!(v, Value::Null)
+                    && !json_scalar_to_string(v).contains(['\r', '\n'])
+            })
+                .map(|(k, v)| format!("{}: {}", k.trim(), json_scalar_to_string(v).trim()))
+                .collect::<Vec<_>>().join("\r\n");
+            if joined.is_empty() { clean.shift_remove("extra-headers"); }
+            else { clean.insert("extra-headers".into(), Value::String(joined)); }
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            clean.insert("extra-headers".into(), Value::String(s.trim().to_string()));
+        }
+        Some(Value::String(_)) | Some(Value::Null) | None => { clean.shift_remove("extra-headers"); }
+        Some(_) => return Err("Naive extra-headers 仅支持字符串或键值映射".into()),
+    }
+
+    const MAX_NAIVE_INT: i64 = i32::MAX as i64;
+    for key in ["insecure-concurrency", "idle-timeout", "tunnel-timeout"] {
+        let Some(v) = clean.get(key).cloned() else { continue };
+        let Some(n) = parse_i64_loose(Some(&v)) else { return Err(format!("Naive {key} 必须为整数")) };
+        if !(0..=MAX_NAIVE_INT).contains(&n) {
+            return Err(format!("Naive {key} 必须在 0 至 {MAX_NAIVE_INT} 之间"));
+        }
+        clean.insert(key.into(), Value::from(n));
+    }
+    // udp-over-tcp 兼容 bool 与 sing-box 风格 {enabled, version}，统一还原为 Mihomo 的 bool + 版本号
+    let mut uot_on = false;
+    match clean.get("udp-over-tcp").cloned() {
+        Some(Value::Object(o)) => {
+            uot_on = o.get("enabled").map(|v| is_truthy(Some(v))).unwrap_or(false);
+            if let Some(ver) = o.get("version").and_then(|v| parse_i64_loose(Some(v))) {
+                if !clean.contains_key("udp-over-tcp-version") {
+                    clean.insert("udp-over-tcp-version".into(), Value::from(ver));
+                }
+            }
+            if uot_on { clean.insert("udp-over-tcp".into(), Value::Bool(true)); }
+            else { clean.shift_remove("udp-over-tcp"); }
+        }
+        Some(Value::Bool(b)) => { uot_on = b; }
+        Some(Value::String(s)) => {
+            uot_on = matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            if uot_on { clean.insert("udp-over-tcp".into(), Value::Bool(true)); }
+            else { clean.shift_remove("udp-over-tcp"); }
+        }
+        Some(Value::Number(n)) => {
+            uot_on = n.as_i64().unwrap_or(0) != 0;
+            if uot_on { clean.insert("udp-over-tcp".into(), Value::Bool(true)); }
+            else { clean.shift_remove("udp-over-tcp"); }
+        }
+        Some(Value::Array(_)) => { clean.shift_remove("udp-over-tcp"); }
+        Some(Value::Null) | None => {}
+    }
+    if let Some(v) = clean.get("udp-over-tcp-version").cloned() {
+        let Some(n) = parse_i64_loose(Some(&v)) else { return Err("Naive udp-over-tcp-version 必须为整数".into()) };
+        if !matches!(n, 0 | 1 | 2) { return Err("Naive udp-over-tcp-version 仅支持 0/1/2".into()); }
+        clean.insert("udp-over-tcp-version".into(), Value::from(n));
+    }
+
+    if let Some(v) = clean.get("ech-opts") {
+        match v {
+            Value::Object(_) | Value::Null => {}
+            Value::String(s) if s.trim().is_empty() => {}
+            _ => return Err("Naive ech-opts 必须为键值映射".into()),
+        }
+    }
+    if protocol == "http" && naive_ech_enabled(clean.get("ech-opts")) {
+        return Err("Naive HTTP 模式不支持 ECH".into());
+    }
+
+    if uot_on {
+        clean.insert("udp".into(), Value::Bool(true));
+    } else {
+        clean.shift_remove("udp");
+    }
+    for key in [
+        "tls", "skip-cert-verify", "fingerprint", "client-fingerprint", "alpn",
+        "quic-congestion-control", "network", "ws-opts", "grpc-opts", "reality-opts",
+        "http-opts", "xhttp-opts", "h2-opts", "mkcp-opts", "kcp-opts",
+        "httpupgrade-opts", "splithttp-opts", "flow", "packet-encoding",
+    ] {
+        clean.shift_remove(key);
+    }
+    Ok(())
+}
+
 pub fn sanitize_mihomo_proxy(p: &IndexMap<String, Value>, name: &str, skip_verify: bool) -> IndexMap<String, Value> {
     let mut clean = IndexMap::new();
     clean.insert("name".into(), Value::String(name.to_string()));
@@ -376,6 +555,11 @@ pub fn sanitize_mihomo_proxy(p: &IndexMap<String, Value>, name: &str, skip_verif
         clean.insert("tls".into(), Value::Bool(true));
     }
     clean.insert("type".into(), Value::String(t.clone()));
+    // Mihomo Naive 字段规范与通用 TLS 协议不同，先规整再走后续 TLS 逻辑；
+    // 失败时保持原样，导出路径会再次校验并给出分类提示。
+    if t == "naive" {
+        let _ = normalize_mihomo_naive(&mut clean);
+    }
     let is_tls = TLS_PROXY_TYPES.contains(&t.as_str())
         || clean.get("tls").and_then(Value::as_bool).unwrap_or(false)
         || clean.contains_key("reality-opts");
@@ -731,12 +915,13 @@ pub fn export_clash_yaml_text(
     const SUPPORTED_TYPES: &[&str] = &[
         "ss", "ssr", "vmess", "vless", "trojan", "socks5", "http", "snell",
         "wireguard", "hysteria", "hysteria2", "tuic", "ssh", "mieru", "anytls",
-        "masque", "openvpn",
+        "masque", "openvpn", "naive",
     ];
     const SUPPORTED_NETS: &[&str] = &[
         "", "tcp", "raw", "ws", "grpc", "h2", "http", "httpupgrade", "xhttp", "kcp", "mkcp",
     ];
     let mut name_by_idx = HashMap::new();
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     let mut ordered = Vec::new();
     for idx in export_indices {
         let Some(node) = all_nodes.get(idx) else { continue };
@@ -755,6 +940,10 @@ pub fn export_clash_yaml_text(
             Some(format!("Mihomo 不支持传输协议: {net}"))
         } else if matches!(norm_type, "vless" | "trojan") && matches!(net.as_str(), "kcp" | "mkcp") {
             Some(format!("Mihomo 仅 VMess 支持 mKCP，{norm_type} 不支持"))
+        } else if norm_type == "naive" {
+            let mut probe = (*node.proxy_dict).clone();
+            probe.insert("type".into(), Value::String("naive".into()));
+            normalize_mihomo_naive(&mut probe).err()
         } else {
             None
         };
@@ -764,10 +953,18 @@ pub fn export_clash_yaml_text(
         }
         let base = if node.name.trim().is_empty() { format!("{}:{}", node.server, node.port) } else { node.name.trim().to_string() };
         let mut name = base.clone();
-        let mut k = 2;
-        while used_names.contains(&name) || reserved_lower.contains(&name.to_lowercase()) {
-            name = format!("{base}_{k}");
-            k += 1;
+        if used_names.contains(&name) || reserved_lower.contains(&name.to_lowercase()) {
+            // 记录每个 base 已尝试到的后缀序号，避免大量重名时都从 _2 重新试探
+            let mut k = *next_suffix.get(&base).unwrap_or(&2);
+            loop {
+                let cand = format!("{base}_{k}");
+                k += 1;
+                if !used_names.contains(&cand) && !reserved_lower.contains(&cand.to_lowercase()) {
+                    name = cand;
+                    break;
+                }
+            }
+            next_suffix.insert(base.clone(), k);
         }
         used_names.insert(name.clone());
         name_by_idx.insert(idx, name.clone());
@@ -819,7 +1016,7 @@ pub fn export_clash_yaml_text(
         let custom_meta = if valid_set.contains(&idx) {
             encode_custom_yaml_metadata(&node.proxy_dict)
         } else {
-            let mut meta_src = node.proxy_dict.clone();
+            let mut meta_src = (*node.proxy_dict).clone();
             meta_src.insert("x-dep-only".into(), Value::Bool(true));
             encode_custom_yaml_metadata(&meta_src)
         };
@@ -1372,19 +1569,54 @@ pub fn mihomo_proxy_to_share_link(p: &IndexMap<String, Value>, name: &str) -> Op
             Some(format!("hysteria://{hp}?{}#{rem_enc}", finish_query(ser)))
         }
         "naive" => {
-            let scheme = if p.get("quic").and_then(Value::as_bool).unwrap_or(false) { "naive+quic" } else { "naive+https" };
-            let u = p.get("username").and_then(Value::as_str).unwrap_or("");
-            let pw = p.get("password").and_then(Value::as_str).unwrap_or("");
-            let auth = if !u.is_empty() && !pw.is_empty() {
-                format!("{}:{}@", pct_encode(u), pct_encode(pw))
+            let protocol = match p.get("protocol").and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+            {
+                Some(proto) => proto,
+                None => if naive_is_quic(p) { "quic".into() } else { "https".into() },
+            };
+            // 标准 Naive 分享链接只有 naive+https / naive+quic；HTTP、非法协议与 ECH
+            // 无法完整表达，不能伪装成 https 导出，否则会改变节点传输协议。
+            if !matches!(protocol.as_str(), "https" | "quic") || naive_ech_enabled(p.get("ech-opts")) {
+                return None;
+            }
+            let scheme = if protocol == "quic" { "naive+quic" } else { "naive+https" };
+            let u = p.get("username").map(json_scalar_to_string).unwrap_or_default();
+            let pw = p.get("password").map(json_scalar_to_string).unwrap_or_default();
+            let auth = if !pw.is_empty() {
+                format!("{}:{}@", pct_encode(&u), pct_encode(&pw))
             } else if !u.is_empty() {
-                format!("{}@", pct_encode(u))
+                format!("{}@", pct_encode(&u))
             } else {
                 String::new()
             };
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
-            if let Some(sni) = p.get("sni").or_else(|| p.get("servername")).and_then(Value::as_str) { ser.append_pair("sni", sni); }
-            if let Some(cc) = p.get("quic-congestion-control").and_then(Value::as_str) { ser.append_pair("quic_congestion_control", cc); }
+            if let Some(sni) = p.get("sni").or_else(|| p.get("servername")).and_then(Value::as_str)
+                .map(str::trim).filter(|s| !s.is_empty())
+            {
+                ser.append_pair("sni", sni);
+            }
+            for key in [
+                "insecure-concurrency", "extra-headers", "udp-over-tcp", "udp-over-tcp-version",
+                "idle-timeout", "tunnel-timeout", "ca",
+            ] {
+                if key == "extra-headers" {
+                    // 键值映射需拼成 "K: V\r\n" 字符串，不能直接塞 JSON
+                    if let Some(m) = p.get(key).and_then(naive_headers_to_map) {
+                        let joined = m.iter()
+                            .map(|(k, v)| format!("{}: {}", k, json_scalar_to_string(v)))
+                            .collect::<Vec<_>>().join("\r\n");
+                        if !joined.is_empty() { ser.append_pair(key, &joined); }
+                    }
+                    continue;
+                }
+                match p.get(key) {
+                    Some(Value::Bool(true)) => { ser.append_pair(key, "1"); }
+                    Some(Value::Null) | Some(Value::Bool(false)) | None => {}
+                    Some(Value::String(s)) if s.is_empty() => {}
+                    Some(v) => { ser.append_pair(key, &json_scalar_to_string(v)); }
+                }
+            }
             let q = finish_query(ser);
             Some(if q.is_empty() { format!("{scheme}://{auth}{hp}#{rem_enc}") } else { format!("{scheme}://{auth}{hp}?{q}#{rem_enc}") })
         }
@@ -1654,8 +1886,12 @@ pub fn proxy_dict_to_singbox_outbound_caps(
             tls.insert("utls".into(), json!({"enabled": true, "fingerprint": fp.as_ref()}));
         }
         if masque {
-            if let Some(pcs) = p.get("x-pcs").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                tls.insert("certificate_sha256".into(), json!([pcs]));
+            let cert_fp = p.get("x-pcs").and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(normalize_cert_sha256)
+                .unwrap_or_default();
+            if !cert_fp.is_empty() {
+                tls.insert("certificate_sha256".into(), json!([cert_fp.to_ascii_lowercase()]));
             }
         }
         Value::Object(tls)
@@ -1891,10 +2127,16 @@ pub fn proxy_dict_to_singbox_outbound_caps(
             }
         }
         "naive" => {
+            // sing-box 的 naive 只有 TLS/QUIC 模式，无法表达 Mihomo 的明文 HTTP 模式
+            if p.get("protocol").and_then(Value::as_str)
+                .map(|s| s.trim().eq_ignore_ascii_case("http")).unwrap_or(false)
+            {
+                return None;
+            }
             ob.insert("type".into(), Value::String("naive".into()));
             if is_truthy(p.get("username")) { ob.insert("username".into(), Value::String(json_scalar_to_string(p.get("username").unwrap()))); }
             if is_truthy(p.get("password")) { ob.insert("password".into(), Value::String(json_scalar_to_string(p.get("password").unwrap()))); }
-            if is_truthy(p.get("quic")) { ob.insert("quic".into(), Value::Bool(true)); }
+            if naive_is_quic(p) { ob.insert("quic".into(), Value::Bool(true)); }
             if let Some(qcc) = p.get("quic-congestion-control").filter(|v| is_truthy(Some(v)))
                 .or_else(|| p.get("quic_congestion_control").filter(|v| is_truthy(Some(v))))
             {
@@ -1905,8 +2147,9 @@ pub fn proxy_dict_to_singbox_outbound_caps(
                     ob.insert("insecure_concurrency".into(), Value::from(n));
                 }
             }
-            if let Some(eh) = p.get("extra-headers").and_then(Value::as_object) {
-                ob.insert("extra_headers".into(), Value::Object(eh.clone()));
+            // Mihomo 导出的 extra-headers 是 "K: V\r\n" 字符串，sing-box 需要映射
+            if let Some(eh) = p.get("extra-headers").and_then(naive_headers_to_map) {
+                if !eh.is_empty() { ob.insert("extra_headers".into(), Value::Object(eh)); }
             }
             if let Some(uot) = p.get("udp-over-tcp") { ob.insert("udp_over_tcp".into(), uot.clone()); }
             ob.insert("tls".into(), json!({
@@ -2348,8 +2591,7 @@ fn ensure_cidr(addr: &str) -> String {
 }
 
 /// 生成 sing-box 1.11+ WireGuard endpoint 或 1.15+ MASQUE-client endpoint 配置。
-#[allow(dead_code)]
-pub fn proxy_dict_to_singbox_endpoint(p: &IndexMap<String, Value>, tag: &str) -> Option<Value> {
+pub fn proxy_dict_to_singbox_endpoint(p: &IndexMap<String, Value>, tag: &str, default_insecure: bool) -> Option<Value> {
     let t = p.get("type")?.as_str()?.to_ascii_lowercase();
     let server = p.get("server")?.as_str()?.trim().to_string();
     let port = extract_int(p.get("port"), 0);
@@ -2383,25 +2625,36 @@ pub fn proxy_dict_to_singbox_endpoint(p: &IndexMap<String, Value>, tag: &str) ->
             Some(Value::Object(ep))
         }
         "masque" => {
-            let sni = p.get("sni").or_else(|| p.get("servername"))
-                .and_then(Value::as_str).unwrap_or("zt-masque.cloudflareclient.com");
+            let sni = p.get("sni").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                .or_else(|| p.get("servername").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+                .unwrap_or("zt-masque.cloudflareclient.com");
+            let alpn = alpn_or_h3(p.get("alpn"));
+            let has_h3 = alpn.iter().any(|v| {
+                v.as_str().map(|s| s.eq_ignore_ascii_case("h3")).unwrap_or(false)
+            });
+            let version = if has_h3 { 3i64 } else { 2i64 };
             let mut tls = Map::new();
             tls.insert("enabled".into(), Value::Bool(true));
             tls.insert("server_name".into(), Value::String(sni.into()));
-            tls.insert("alpn".into(), Value::Array(alpn_or_h3(p.get("alpn"))));
-            if p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) {
+            tls.insert("alpn".into(), Value::Array(alpn));
+            if default_insecure || p.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false) {
                 tls.insert("insecure".into(), Value::Bool(true));
             }
-            if let Some(pcs) = p.get("x-pcs").and_then(Value::as_str) {
-                tls.insert("certificate_sha256".into(), json!([pcs]));
+            let cert_fp = p.get("x-pcs").and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| p.get("fingerprint").and_then(Value::as_str))
+                .map(normalize_cert_sha256)
+                .unwrap_or_default();
+            if !cert_fp.is_empty() {
+                tls.insert("certificate_sha256".into(), json!([cert_fp.to_ascii_lowercase()]));
             }
-            let mtu = parse_i64_loose(p.get("mtu")).unwrap_or(1280);
+            let mtu = parse_i64_loose(p.get("mtu")).filter(|m| *m > 0).unwrap_or(1280);
             let mut ep = Map::new();
             ep.insert("type".into(), Value::String("masque-client".into()));
             ep.insert("tag".into(), Value::String(tag.into()));
             ep.insert("server".into(), Value::String(server));
             ep.insert("server_port".into(), Value::from(port));
-            ep.insert("version".into(), Value::from(3i64));
+            ep.insert("version".into(), Value::from(version));
             ep.insert("mtu".into(), Value::from(mtu));
             ep.insert("tls".into(), Value::Object(tls));
             if let Some(u) = p.get("username").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -2428,6 +2681,107 @@ mod tests {
         p.insert("server".into(), Value::String("1.2.3.4".into()));
         p.insert("port".into(), Value::from(443));
         p
+    }
+
+    #[test]
+    fn mihomo_naive_normalizes_and_drops_tls_fields() {
+        let mut p = base("naive");
+        p.insert("username".into(), Value::String("u".into()));
+        p.insert("password".into(), Value::String("pw".into()));
+        p.insert("protocol".into(), Value::String("QUIC".into()));
+        p.insert("quic".into(), Value::Bool(true));
+        p.insert("servername".into(), Value::String("sni.example.com".into()));
+        p.insert("skip-cert-verify".into(), Value::Bool(true));
+        p.insert("client-fingerprint".into(), Value::String("chrome".into()));
+        p.insert("alpn".into(), json!(["h3"]));
+        p.insert("extra-headers".into(), json!({"X-Test": "1", "User-Agent": "demo"}));
+        p.insert("insecure-concurrency".into(), Value::from(2));
+        p.insert("udp-over-tcp".into(), Value::Bool(true));
+        p.insert("udp-over-tcp-version".into(), Value::from(2));
+
+        let s = sanitize_mihomo_proxy(&p, "n", true);
+        assert_eq!(s.get("protocol").and_then(Value::as_str), Some("quic"));
+        assert!(s.get("quic").is_none());
+        assert_eq!(s.get("sni").and_then(Value::as_str), Some("sni.example.com"));
+        assert!(s.get("servername").is_none());
+        assert!(s.get("skip-cert-verify").is_none());
+        assert!(s.get("client-fingerprint").is_none());
+        assert!(s.get("alpn").is_none());
+        assert!(s.get("tls").is_none());
+        let eh = s.get("extra-headers").and_then(Value::as_str).unwrap_or_default();
+        assert!(eh.contains("X-Test: 1") && eh.contains("User-Agent: demo") && eh.contains("\r\n"));
+        assert_eq!(s.get("insecure-concurrency").and_then(Value::as_i64), Some(2));
+        assert_eq!(s.get("udp-over-tcp-version").and_then(Value::as_i64), Some(2));
+        assert_eq!(s.get("udp").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn mihomo_export_naive_supported_and_validated() {
+        let mut p = base("naive");
+        p.insert("username".into(), Value::String("u".into()));
+        p.insert("password".into(), Value::String("pw".into()));
+        p.insert("sni".into(), Value::String("sni.example.com".into()));
+        let node = |name: &str, dict: &IndexMap<String, Value>| NodeRecord {
+            proto_type: "naive".into(), name: name.into(), server: "1.2.3.4".into(), port: 443,
+            delay: None, speed: None, ai: String::new(), err_tip: String::new(),
+            delay_err: String::new(), speed_err: String::new(), ai_err: String::new(),
+            raw_link: String::new(), proxy_dict: Arc::new(dict.clone()),
+        };
+        let ok = node("ok", &p);
+        let mut bad = p.clone();
+        bad.insert("username".into(), Value::String(String::new()));
+        let bad = node("bad", &bad);
+        let (yaml, cnt, skipped) = export_clash_yaml_text(&[0, 1], &[ok, bad]);
+        assert_eq!(cnt, 1);
+        assert!(yaml.contains("\"type\":\"naive\""));
+        assert!(yaml.contains("\"protocol\":\"https\""));
+        assert!(yaml.contains("\"sni\":\"sni.example.com\""));
+        assert!(yaml.contains("\"username\":\"u\""));
+        assert!(skipped.iter().any(|(n, r)| n == "bad" && r.contains("认证信息不完整")));
+
+        // 导出的 Naive 配置应能被自身解析器无损读回
+        let (parsed, _, _) = crate::parser::parse_clash_yaml_data(&yaml);
+        let back = parsed.iter().find(|n| n.name == "ok").expect("应解析出 naive 节点");
+        assert_eq!(back.proxy_dict.get("type").and_then(Value::as_str), Some("naive"));
+        assert_eq!(back.proxy_dict.get("protocol").and_then(Value::as_str), Some("https"));
+        assert_eq!(back.proxy_dict.get("sni").and_then(Value::as_str), Some("sni.example.com"));
+        assert!(back.proxy_dict.get("tls").is_none());
+    }
+
+    #[test]
+    fn mihomo_naive_udp_over_tcp_object_from_singbox() {
+        let mut p = base("naive");
+        p.insert("udp-over-tcp".into(), json!({"enabled": false, "version": 2}));
+        let s = sanitize_mihomo_proxy(&p, "n", false);
+        assert_eq!(s.get("udp-over-tcp-version").and_then(Value::as_i64), Some(2));
+        assert!(s.get("udp-over-tcp").is_none());
+        assert!(s.get("udp").is_none());
+
+        let mut on = base("naive");
+        on.insert("udp-over-tcp".into(), json!({"enabled": true, "version": 1}));
+        let s2 = sanitize_mihomo_proxy(&on, "n", false);
+        assert_eq!(s2.get("udp-over-tcp").and_then(Value::as_bool), Some(true));
+        assert_eq!(s2.get("udp-over-tcp-version").and_then(Value::as_i64), Some(1));
+        assert_eq!(s2.get("udp").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn naive_share_link_protocol_parity() {
+        let mut p = base("naive");
+        p.insert("protocol".into(), Value::String("quic".into()));
+        p.insert("username".into(), Value::String("u".into()));
+        p.insert("password".into(), Value::String("pw".into()));
+        p.insert("sni".into(), Value::String("sni.example.com".into()));
+        let link = mihomo_proxy_to_share_link(&p, "n").expect("应生成 naive+quic 链接");
+        assert!(link.starts_with("naive+quic://u:pw@1.2.3.4:443?"));
+        assert!(link.contains("sni=sni.example.com"));
+        // 明文 HTTP 与 ECH 无法用分享链接完整表达
+        let mut plain = base("naive");
+        plain.insert("protocol".into(), Value::String("http".into()));
+        assert!(mihomo_proxy_to_share_link(&plain, "n").is_none());
+        let mut ech = base("naive");
+        ech.insert("ech-opts".into(), json!({"enable": true}));
+        assert!(mihomo_proxy_to_share_link(&ech, "n").is_none());
     }
 
     #[test]
@@ -2473,7 +2827,7 @@ mod tests {
             proto_type: "vless".into(), name: "xh".into(), server: "1.2.3.4".into(), port: 443,
             delay: None, speed: None, ai: String::new(), err_tip: String::new(),
             delay_err: String::new(), speed_err: String::new(), ai_err: String::new(),
-            raw_link: String::new(), proxy_dict: p,
+            raw_link: String::new(), proxy_dict: Arc::new(p),
         };
         let mut wg = base("wireguard");
         wg.insert("x-addresses".into(), json!(["10.0.0.2/32"]));
@@ -2481,7 +2835,7 @@ mod tests {
             proto_type: "wireguard".into(), name: "wg".into(), server: "1.2.3.5".into(), port: 51820,
             delay: None, speed: None, ai: String::new(), err_tip: String::new(),
             delay_err: String::new(), speed_err: String::new(), ai_err: String::new(),
-            raw_link: String::new(), proxy_dict: wg,
+            raw_link: String::new(), proxy_dict: Arc::new(wg),
         };
         let (yaml, cnt, _) = export_clash_yaml_text(&[0, 1], &[node, wg_node]);
         assert_eq!(cnt, 2);
@@ -2517,7 +2871,7 @@ mod tests {
             speed_err: String::new(),
             ai_err: String::new(),
             raw_link: String::new(),
-            proxy_dict: p,
+            proxy_dict: Arc::new(p),
         };
         let (yaml, cnt, skipped) = export_clash_yaml_text(&[0], std::slice::from_ref(&node));
         assert_eq!(cnt, 1);
@@ -2563,7 +2917,7 @@ mod tests {
             speed_err: String::new(),
             ai_err: String::new(),
             raw_link: String::new(),
-            proxy_dict: p,
+            proxy_dict: Arc::new(p),
         };
         let (yaml, _, _) = export_clash_yaml_text(&[0], std::slice::from_ref(&node));
 
@@ -2898,14 +3252,24 @@ mod tests {
     fn singbox_endpoint_alpn_and_empty_psk() {
         let mut m = base("masque");
         m.insert("alpn".into(), json!(["h2"]));
-        let out = proxy_dict_to_singbox_endpoint(&m, "n").unwrap();
+        let out = proxy_dict_to_singbox_endpoint(&m, "n", false).unwrap();
         assert_eq!(out["tls"]["alpn"], json!(["h2"]));
+        assert_eq!(out["version"], 2);
+        m.insert("alpn".into(), json!(["H2", "H3"]));
+        let out = proxy_dict_to_singbox_endpoint(&m, "n", false).unwrap();
+        assert_eq!(out["tls"]["alpn"], json!(["h2", "h3"]));
+        assert_eq!(out["version"], 3);
+        m.remove("alpn");
+        let out = proxy_dict_to_singbox_endpoint(&m, "n", true).unwrap();
+        assert_eq!(out["tls"]["alpn"], json!(["h3"]));
+        assert_eq!(out["version"], 3);
+        assert_eq!(out["tls"]["insecure"], true);
         let mut w = base("wireguard");
         w.insert("private-key".into(), Value::String("priv".into()));
         w.insert("public-key".into(), Value::String("pub".into()));
         w.insert("ip".into(), Value::String("10.0.0.2".into()));
         w.insert("preshared-key".into(), Value::String("".into()));
-        let out = proxy_dict_to_singbox_endpoint(&w, "n").unwrap();
+        let out = proxy_dict_to_singbox_endpoint(&w, "n", false).unwrap();
         assert!(out["peers"][0].get("pre_shared_key").is_none());
     }
 }

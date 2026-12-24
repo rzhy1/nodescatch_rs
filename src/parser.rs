@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn has_share_scheme(text: &str) -> bool {
@@ -22,7 +22,7 @@ pub fn has_share_scheme(text: &str) -> bool {
 /// 仅匹配实际代理分享协议（排除 http/https 网页链接），用于 HTML 错误页识别。
 pub fn has_proxy_scheme(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?:vmess|vless|trojan|ss|ssr|tuic|socks5?|hysteria2?|hy2|anytls|wireguard|naive(?:\+https|\+quic)?|mierus?|masque)://").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9+.-])(?:vmess|vless|trojan|ss|ssr|tuic|socks5?|hysteria2?|hy2|anytls|wireguard|naive(?:\+https|\+quic)?|mierus?|masque)://").unwrap())
         .is_match(text)
 }
 
@@ -273,9 +273,11 @@ pub fn extract_mbps(val: Option<&Value>, default: i64) -> i64 {
             return (v.round() as i64).max(1);
         }
     }
-    let base = s.find(|c: char| c.is_ascii_digit()).and_then(|idx| {
-        let digits: String = s[idx..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse::<i64>().ok()
+    let base = s.trim().parse::<f64>().ok().map(|f| f.round() as i64).or_else(|| {
+        s.find(|c: char| c.is_ascii_digit()).and_then(|idx| {
+            let digits: String = s[idx..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i64>().ok()
+        })
     });
     base.unwrap_or(default)
 }
@@ -1495,7 +1497,7 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
                             nested = format!("{}@{}", nested.trim_end_matches('@'), host_port);
                         }
                         let (mut n_node, w) = parse_share_link_to_mihomo(&nested, default_insecure)?;
-                        if !remarks.is_empty() { n_node.name = remarks.clone(); n_node.proxy_dict.insert("name".into(), Value::String(remarks)); }
+                        if !remarks.is_empty() { n_node.name = remarks.clone(); Arc::make_mut(&mut n_node.proxy_dict).insert("name".into(), Value::String(remarks)); }
                         n_node.raw_link.clear();
                         return Ok((n_node, w));
                     }
@@ -1806,12 +1808,45 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
                     params.get("udp").map(|v| param_is_true_yes(v)).unwrap_or(true),
                 ));
             }
-            if proto == "naive" && (quic_mode || params.get("quic").map(|s| param_is_true(s)).unwrap_or(false)) {
-                proxy.insert("quic".into(), Value::Bool(true));
-            }
             if proto == "naive" {
+                // 与 Python 版一致：Mihomo/Naive 用 protocol 表示 https/http/quic 传输模式
+                let is_quic = quic_mode || params.get("quic").map(|s| param_is_true(s)).unwrap_or(false);
+                proxy.insert("protocol".into(), Value::String(if is_quic { "quic".into() } else { "https".into() }));
                 if let Some(cc) = params.get("quic_congestion_control").filter(|s| !s.trim().is_empty()) {
                     proxy.insert("quic-congestion-control".into(), Value::String(cc.trim().into()));
+                }
+                if let Some(v) = params.get("insecure-concurrency").map(str::trim).filter(|s| !s.is_empty()) {
+                    match v.parse::<i64>() {
+                        Ok(n) if n >= 0 => { proxy.insert("insecure-concurrency".into(), Value::from(n)); }
+                        _ => return Err("Naive insecure-concurrency 必须是非负整数".into()),
+                    }
+                }
+                if let Some(v) = params.get("extra-headers").map(str::trim).filter(|s| !s.is_empty()) {
+                    proxy.insert("extra-headers".into(), Value::String(v.into()));
+                }
+                let uot_on = params.get("udp-over-tcp")
+                    .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                    .unwrap_or(false);
+                if uot_on {
+                    proxy.insert("udp-over-tcp".into(), Value::Bool(true));
+                    proxy.insert("udp".into(), Value::Bool(true));
+                }
+                if let Some(v) = params.get("udp-over-tcp-version").map(str::trim).filter(|s| !s.is_empty()) {
+                    match v.parse::<i64>() {
+                        Ok(n) if matches!(n, 1 | 2) => { proxy.insert("udp-over-tcp-version".into(), Value::from(n)); }
+                        _ => return Err("Naive udp-over-tcp-version 仅支持 1 或 2".into()),
+                    }
+                }
+                for key in ["idle-timeout", "tunnel-timeout"] {
+                    if let Some(v) = params.get(key).map(str::trim).filter(|s| !s.is_empty()) {
+                        match v.parse::<i64>() {
+                            Ok(n) if n >= 0 => { proxy.insert(key.into(), Value::from(n)); }
+                            _ => return Err(format!("Naive {key} 必须是非负整数")),
+                        }
+                    }
+                }
+                if let Some(ca) = params.get("ca").map(str::trim).filter(|s| !s.is_empty()) {
+                    proxy.insert("ca".into(), Value::String(ca.into()));
                 }
             }
             if proto == "http" && (source_proto == "https" || params.get("tls").map(|s| param_is_true(s)).unwrap_or(false)) {
@@ -1940,17 +1975,36 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
         }
         "masque" => {
             let (raw_main, q_str) = main_part.split_once('?').unwrap_or((main_part.as_ref(), ""));
-            let (server, port) = split_host_port(raw_main, 443, true)?;
+            let (cred, host_part) = match raw_main.rsplit_once('@') {
+                Some((c, h)) => (percent_decode(c.trim()).trim().to_string(), h),
+                None => (String::new(), raw_main),
+            };
+            let (server, port) = split_host_port(host_part, 443, true)?;
             let params = parse_share_query(q_str);
             let priv_k = params.get("privatekey").or_else(|| params.get("private-key")).unwrap_or_default();
             let pub_k = params.get("publickey").or_else(|| params.get("public-key")).unwrap_or_default();
-            if priv_k.is_empty() || pub_k.is_empty() { return Err("MASQUE 缺少 privateKey 或 publicKey".into()); }
+            let has_warp_keys = !priv_k.is_empty() && !pub_k.is_empty();
+            if !has_warp_keys && cred.is_empty() {
+                return Err("MASQUE 缺少必要参数(privateKey/publicKey 或 username:password)".into());
+            }
             proxy.insert("type".into(), Value::String("masque".into()));
             proxy.insert("server".into(), Value::String(server.clone()));
             proxy.insert("port".into(), Value::from(port));
-            proxy.insert("private-key".into(), Value::String(priv_k.to_string()));
-            proxy.insert("public-key".into(), Value::String(pub_k.to_string()));
-            proxy.insert("ip".into(), Value::String(params.get("ip").unwrap_or("172.16.0.2").to_string()));
+            if !cred.is_empty() {
+                if let Some((u, pw)) = cred.split_once(':') {
+                    proxy.insert("username".into(), Value::String(u.to_string()));
+                    proxy.insert("password".into(), Value::String(pw.to_string()));
+                } else {
+                    proxy.insert("username".into(), Value::String(cred.clone()));
+                }
+            }
+            if has_warp_keys {
+                proxy.insert("private-key".into(), Value::String(priv_k.to_string()));
+                proxy.insert("public-key".into(), Value::String(pub_k.to_string()));
+                proxy.insert("ip".into(), Value::String(params.get("ip").unwrap_or("172.16.0.2").to_string()));
+            } else if let Some(ip) = params.get("ip").filter(|s| !s.trim().is_empty()) {
+                proxy.insert("ip".into(), Value::String(ip.trim().into()));
+            }
             proxy.insert("udp".into(), Value::Bool(
                 params.get("udp").map(|v| param_is_true_yes(v)).unwrap_or(true),
             ));
@@ -1967,7 +2021,7 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
             }
             proxy.insert("remote-dns-resolve".into(), Value::Bool(true));
             if let Some(sni) = params.get("sni").filter(|s| !s.is_empty()) { proxy.insert("sni".into(), Value::String(sni.to_string())); }
-            else if server.contains("162.159.") || server.contains("2606:4700:") { proxy.insert("sni".into(), Value::String("zt-masque.cloudflareclient.com".into())); }
+            else if has_warp_keys && (server.contains("162.159.") || server.contains("2606:4700:")) { proxy.insert("sni".into(), Value::String("zt-masque.cloudflareclient.com".into())); }
             if let Some(alpn) = params.get("alpn").filter(|s| !s.is_empty()) {
                 proxy.insert("alpn".into(), Value::Array(normalize_alpn_vec(alpn).into_iter().map(Value::String).collect()));
             }
@@ -1998,7 +2052,7 @@ pub fn parse_share_link_to_mihomo(raw_link: &str, default_insecure: bool) -> Res
         delay: None, speed: None, ai: String::new(),
         err_tip: String::new(), delay_err: String::new(), speed_err: String::new(), ai_err: String::new(),
         raw_link: if raw_link_dirty { String::new() } else { link.to_string() },
-        proxy_dict: proxy,
+        proxy_dict: Arc::new(proxy),
     }, warnings))
 }
 
@@ -2395,7 +2449,7 @@ pub fn parse_clash_yaml_data(raw_text: &str) -> (Vec<NodeRecord>, Vec<ProviderIt
             proto_type: ptype, name, server, port: port_i as u16,
             delay: None, speed: None, ai: String::new(),
             err_tip: String::new(), delay_err: String::new(), speed_err: String::new(), ai_err: String::new(),
-            raw_link: String::new(), proxy_dict: p_map,
+            raw_link: String::new(), proxy_dict: Arc::new(p_map),
         });
     }
     stats.raw_records = raw_proxies.len();
@@ -2500,7 +2554,7 @@ fn build_xray_json_xdrive_nodes(arr: &[Value], default_insecure: bool) -> (Vec<N
             delay: None, speed: None, ai: String::new(),
             err_tip: String::new(), delay_err: String::new(), speed_err: String::new(), ai_err: String::new(),
             raw_link: String::new(),
-            proxy_dict: p,
+            proxy_dict: Arc::new(p),
         });
     }
     let cnt = nodes.len();
@@ -2648,7 +2702,7 @@ mod tests {
     #[test]
     fn xdrive_without_encryption_is_config_invalid() {
         let mut n = parse(&xdrive_link());
-        n.proxy_dict.insert("encryption".into(), Value::String("none".into()));
+        n.proxy_dict = { let mut m = (*n.proxy_dict).clone(); m.insert("encryption".into(), Value::String("none".into())); Arc::new(m) };
         assert!(proxy_dict_to_xray_outbound(&n.proxy_dict, "probe", false).is_none(),
             "encryption=none 的 xdrive 不得生成出站");
     }

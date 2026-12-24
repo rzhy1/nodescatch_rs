@@ -15,11 +15,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 futures-util = "0.3"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml_ng = "0.10"
 rayon = "1"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 base64 = "0.23.1"
 url = "2"
 indexmap = { version = "2", features = ["serde"] }

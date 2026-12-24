@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 
 const IGNORED_KEYS: &[&str] = &["name", "ps", "remark", "remarks", "x-import-id", "x-dep-only"];
 
@@ -120,7 +121,8 @@ fn write_i64(v: i64, out: &mut Vec<u8>) {
 fn write_canonical(value: &Value, parent_key: Option<&str>, out: &mut Vec<u8>) {
     match value {
         Value::Object(map) => {
-            let mut keys: Vec<&str> = map.keys().map(String::as_str).filter(|k| !is_ignored(k)).collect();
+            // 忽略键只在顶层 canonicalize_proxy 过滤，嵌套对象中的 name/remark 等应保留
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
             keys.sort_unstable();
             out.push(b'{');
             for (i, k) in keys.iter().enumerate() {
@@ -202,7 +204,7 @@ fn is_empty_json_value(v: &Value) -> bool {
 
 fn canonicalize_proxy(n: &NodeRecord, proto: &str, server: &str) -> Option<Map<String, Value>> {
     let mut p: Map<String, Value> = Map::new();
-    for (k, v) in &n.proxy_dict {
+    for (k, v) in n.proxy_dict.iter() {
         if is_ignored(k) || v.is_null() { continue; }
         p.insert(k.clone(), v.clone());
     }
@@ -527,11 +529,21 @@ fn resolve_dialer_index(
     Some(list[0])
 }
 
+const MAX_FINGERPRINT_DEPTH: usize = 128;
+
 fn compute_fingerprint(
     idx: usize, nodes: &[NodeRecord],
     lookup: &(HashMap<String, Vec<usize>>, HashMap<(String, String), Vec<usize>>),
     visiting: &mut Vec<usize>,
+    cache: Option<&Mutex<HashMap<usize, Option<String>>>>,
+    depth: usize,
 ) -> Option<String> {
+    if depth > MAX_FINGERPRINT_DEPTH { return None; }
+    if let Some(c) = cache {
+        if let Ok(g) = c.lock() {
+            if let Some(v) = g.get(&idx) { return v.clone(); }
+        }
+    }
     let n = nodes.get(idx)?;
     let mut proto = n.proto_type.trim().to_ascii_lowercase();
     if proto == "socks" { proto = "socks5".into(); }
@@ -544,7 +556,7 @@ fn compute_fingerprint(
             let d_i = resolve_dialer_index(n, &dp, nodes, lookup)?;
             if d_i == idx || visiting.contains(&d_i) { return None; }
             visiting.push(idx);
-            let dep_fp = compute_fingerprint(d_i, nodes, lookup, visiting);
+            let dep_fp = compute_fingerprint(d_i, nodes, lookup, visiting, cache, depth + 1);
             visiting.pop();
             let dep_fp = dep_fp?;
             map.remove("dialer-proxy");
@@ -563,7 +575,13 @@ fn compute_fingerprint(
         write_canonical(v, Some(k), &mut out);
     }
     out.push(b'}');
-    String::from_utf8(out).ok()
+    let fp = String::from_utf8(out).ok();
+    if let Some(c) = cache {
+        if let Ok(mut g) = c.lock() {
+            g.insert(idx, fp.clone());
+        }
+    }
+    fp
 }
 
 pub fn deduplicate_nodes(nodes: &mut Vec<NodeRecord>, visible_indices: &[usize]) -> usize {
@@ -585,10 +603,13 @@ pub fn deduplicate_nodes(nodes: &mut Vec<NodeRecord>, visible_indices: &[usize])
     };
     let lookup = (global_map, scoped_map);
 
+    // 无链式依赖时不存在重复计算，跳过全局缓存，省掉每节点两次加锁
+    let cache: Mutex<HashMap<usize, Option<String>>> = Mutex::new(HashMap::new());
+    let cache_ref = if any_dialer { Some(&cache) } else { None };
     let fps: Vec<Option<String>> = (0..nodes.len()).into_par_iter().map(|i| {
         if !visible[i] { return None; }
         let mut visiting = Vec::new();
-        compute_fingerprint(i, nodes, &lookup, &mut visiting)
+        compute_fingerprint(i, nodes, &lookup, &mut visiting, cache_ref, 0)
     }).collect();
 
     let mut fps = fps;
@@ -697,8 +718,8 @@ pub fn deduplicate_nodes(nodes: &mut Vec<NodeRecord>, visible_indices: &[usize])
                 };
                 let Some((new_dp, new_scope)) = mapped else { continue; };
                 if new_scope != scope {
-                    if new_scope.is_empty() { n.proxy_dict.shift_remove("x-import-id"); }
-                    else { n.proxy_dict.insert("x-import-id".into(), Value::String(new_scope.clone())); }
+                    if new_scope.is_empty() { Arc::make_mut(&mut n.proxy_dict).shift_remove("x-import-id"); }
+                    else { Arc::make_mut(&mut n.proxy_dict).insert("x-import-id".into(), Value::String(new_scope.clone())); }
                     let mut names = vec![n.name.trim().to_string()];
                     if let Some(pn) = n.proxy_dict.get("name").and_then(Value::as_str) {
                         let pn = pn.trim().to_string();
@@ -709,7 +730,7 @@ pub fn deduplicate_nodes(nodes: &mut Vec<NodeRecord>, visible_indices: &[usize])
                     }
                 }
                 if new_dp != dp {
-                    n.proxy_dict.insert("dialer-proxy".into(), Value::String(new_dp));
+                    Arc::make_mut(&mut n.proxy_dict).insert("dialer-proxy".into(), Value::String(new_dp));
                 }
             }
             // 本轮没有任何节点改变作用域，说明级联已经收敛
@@ -766,10 +787,10 @@ mod tests {
     fn node(link: &str, scope: &str, dialer: Option<&str>) -> NodeRecord {
         let (mut n, _) = parse_share_link_to_mihomo(link, false).expect("链接应能解析");
         if !scope.is_empty() {
-            n.proxy_dict.insert("x-import-id".into(), Value::String(scope.into()));
+            Arc::make_mut(&mut n.proxy_dict).insert("x-import-id".into(), Value::String(scope.into()));
         }
         if let Some(d) = dialer {
-            n.proxy_dict.insert("dialer-proxy".into(), Value::String(d.into()));
+            Arc::make_mut(&mut n.proxy_dict).insert("dialer-proxy".into(), Value::String(d.into()));
         }
         n
     }
@@ -792,24 +813,28 @@ mod tests {
     fn xhttp_extra_normalized_like_clash_form() {
         // 分享链接形态（extra 内嵌 Xray camelCase）应与 Clash 形态（Mihomo kebab-case）指纹一致
         let mut a = node("vless://u@1.2.3.4:443?encryption=none&security=tls&type=xhttp#A", "", None);
-        a.proxy_dict.insert(
-            "xhttp-opts".into(),
-            serde_json::json!({
-                "path": "/x", "mode": "auto",
-                "extra": {"xPaddingBytes": 2048, "scMinPostsIntervalMs": 0}
-            }),
-        );
+        a.proxy_dict = Arc::new({
+            let mut m = (*a.proxy_dict).clone();
+            m.insert(
+                "xhttp-opts".into(),
+                serde_json::json!({
+                    "path": "/x", "mode": "auto",
+                    "extra": {"xPaddingBytes": 2048, "scMinPostsIntervalMs": 0}
+                }),
+            );
+            m
+        });
         let mut b = a.clone();
         b.name = "B".into();
-        if let Some(p) = b.proxy_dict.get_mut("name") { *p = Value::String("B".into()); }
-        b.proxy_dict.insert(
+        if let Some(p) = Arc::make_mut(&mut b.proxy_dict).get_mut("name") { *p = Value::String("B".into()); }
+        Arc::make_mut(&mut b.proxy_dict).insert(
             "xhttp-opts".into(),
             serde_json::json!({"path": "/x", "mode": "auto", "x-padding-bytes": "2048"}),
         );
         // 未映射 extra 不同则不能合并
         let mut c = a.clone();
         c.name = "C".into();
-        c.proxy_dict.insert(
+        Arc::make_mut(&mut c.proxy_dict).insert(
             "xhttp-opts".into(),
             serde_json::json!({"path": "/x", "mode": "auto", "extra": {"downloadSettings": {"address": "d.example.com"}}}),
         );
@@ -826,8 +851,8 @@ mod tests {
         let a = node("mieru://user:pass@1.2.3.4:443?port=443&protocol=TCP#A", "", None);
         let mut b = a.clone();
         b.name = "B".into();
-        if let Some(p) = b.proxy_dict.get_mut("name") { *p = Value::String("B".into()); }
-        b.proxy_dict.shift_remove("x-port-bindings");
+        if let Some(p) = Arc::make_mut(&mut b.proxy_dict).get_mut("name") { *p = Value::String("B".into()); }
+        Arc::make_mut(&mut b.proxy_dict).shift_remove("x-port-bindings");
         let mut nodes = vec![a, b];
         let removed = deduplicate_nodes(&mut nodes, &[0, 1]);
         assert_eq!(removed, 1);
@@ -840,7 +865,7 @@ mod tests {
         let a = node("trojan://pw@1.2.3.4:443#A", "", None);
         let mut b = a.clone();
         b.name = "B".into();
-        if let Some(p) = b.proxy_dict.get_mut("name") { *p = Value::String("B".into()); }
+        if let Some(p) = Arc::make_mut(&mut b.proxy_dict).get_mut("name") { *p = Value::String("B".into()); }
         let mut nodes = vec![a, b];
         let removed = deduplicate_nodes(&mut nodes, &[1, 0]);
         assert_eq!(removed, 1);
@@ -853,10 +878,10 @@ mod tests {
         // 保留代表名为空时无法重映射下游，应保留重复节点
         let mut a = node("trojan://pw@1.2.3.4:443#A", "", None);
         a.name = String::new();
-        a.proxy_dict.insert("name".into(), Value::String(String::new()));
+        a.proxy_dict = Arc::new({ let mut m = (*a.proxy_dict).clone(); m.insert("name".into(), Value::String(String::new())); m });
         let mut b = node("trojan://pw@1.2.3.4:443#B", "", None);
         b.name = "B".into();
-        b.proxy_dict.insert("name".into(), Value::String("B".into()));
+        b.proxy_dict = Arc::new({ let mut m = (*b.proxy_dict).clone(); m.insert("name".into(), Value::String("B".into())); m });
         let c = node("trojan://pw@1.2.3.5:443#C", "", Some("B"));
         let mut nodes = vec![a, b, c];
         let removed = deduplicate_nodes(&mut nodes, &[0, 1, 2]);
@@ -952,8 +977,9 @@ mod tests {
             let map = canonicalize_proxy(n, &proto, &server).expect("应能规范化");
             let expected = serde_json::to_string(&legacy_canon(&Value::Object(map), None)).unwrap();
             let mut v = Vec::new();
+            let cache = Mutex::new(HashMap::new());
             assert_eq!(
-                compute_fingerprint(i, &nodes, &lookup, &mut v),
+                compute_fingerprint(i, &nodes, &lookup, &mut v, Some(&cache), 0),
                 Some(expected),
                 "节点 {i} 的快速序列化结果与 serde_json 不一致"
             );
